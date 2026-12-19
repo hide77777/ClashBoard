@@ -295,8 +295,7 @@ public sealed class RulesetDialog
         root.Children.Add(bottomBar);
 
         _window.Content = root;
-        DarkWindowHelper.AttachDarkChromeAndPreventFlash(_window, root);
-        DarkWindowHelper.RestoreBoundsIfValid(_window, 980, 760, null, null, false);
+        DarkWindowHelper.InitializeDarkWindow(_window, root, 980, 760);
 
         root.Loaded += async (_, _) => await LoadRulesAsync();
     }
@@ -690,12 +689,7 @@ public sealed class RulesetDialog
     {
         if (string.IsNullOrWhiteSpace(iso)) return "";
         if (!DateTimeOffset.TryParse(iso, out var dto)) return "";
-        var diff = DateTimeOffset.Now - dto.ToLocalTime();
-        if (diff.TotalSeconds < 60) return "たった今";
-        var loc = LocalizationService.Instance;
-        if (diff.TotalMinutes < 60) return loc.Format("Time_MinutesAgoFmt", (int)diff.TotalMinutes);
-        if (diff.TotalHours < 24) return loc.Format("Time_HoursAgoFmt", (int)diff.TotalHours);
-        return loc.Format("Time_DaysAgoFmt", (int)diff.TotalDays);
+        return SubscriptionProfile.FormatRelativeTime(dto);
     }
 
     private UIElement BuildExpandedRuleSetPanel(RouterRuleEntryViewModel entry)

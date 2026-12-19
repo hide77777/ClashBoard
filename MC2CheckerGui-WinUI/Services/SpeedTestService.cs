@@ -244,6 +244,38 @@ public sealed class SpeedTestService
         return new BurstMeasureResult(false, 0, 0, 0, null, detectedIpVer, detectedIp, detectedHost, err);
     }
 
+    public static string AppendOrReplaceQueryParam(string url, string key, string value)
+    {
+        int qIdx = url.IndexOf('?');
+        if (qIdx < 0)
+            return $"{url}?{key}={value}";
+
+        string basePart = url[..qIdx];
+        string queryPart = url[(qIdx + 1)..];
+        string[] parts = queryPart.Split('&', StringSplitOptions.RemoveEmptyEntries);
+        var updated = new List<string>(parts.Length + 1);
+        bool replaced = false;
+        foreach (string part in parts)
+        {
+            int eq = part.IndexOf('=');
+            string k = eq >= 0 ? part[..eq] : part;
+            if (k.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!replaced)
+                {
+                    updated.Add($"{key}={value}");
+                    replaced = true;
+                }
+                continue;
+            }
+            updated.Add(part);
+        }
+        if (!replaced)
+            updated.Add($"{key}={value}");
+
+        return $"{basePart}?{string.Join("&", updated)}";
+    }
+
     public static async Task<DirectDownloadResult> MeasureDirectDownloadAsync(
         HttpClient speedClient,
         HttpClient apiClient,
@@ -254,7 +286,8 @@ public sealed class SpeedTestService
         int measureTimeoutMs,
         int monitorIntervalMs,
         Action<double, double, double>? onProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? userAgentOverride = null)
     {
         var loc = LocalizationService.Instance;
         using var ttfbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -263,19 +296,70 @@ public sealed class SpeedTestService
         var sw = Stopwatch.StartNew();
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            if (maxBytes > 0)
-                req.Headers.Range = new RangeHeaderValue(0, maxBytes - 1);
+            HttpRequestMessage BuildDownloadRequest(string targetUrl, long rangeMaxBytes)
+            {
+                bool isGoogleVideo = targetUrl.Contains("googlevideo.com", StringComparison.OrdinalIgnoreCase);
+                string reqUrl = targetUrl;
+                if (isGoogleVideo && rangeMaxBytes > 0
+                    && !targetUrl.Contains("range=", StringComparison.OrdinalIgnoreCase))
+                {
+                    // YouTube CDN は HTTP Range ヘッダよりクエリパラメータ range= の方が安定
+                    reqUrl = AppendOrReplaceQueryParam(targetUrl, "range", $"0-{rangeMaxBytes - 1}");
+                }
 
-            using var resp = await speedClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ttfbCts.Token);
+                var r = new HttpRequestMessage(HttpMethod.Get, reqUrl);
+                if (!isGoogleVideo && rangeMaxBytes > 0)
+                    r.Headers.Range = new RangeHeaderValue(0, rangeMaxBytes - 1);
+                if (isGoogleVideo)
+                {
+                    r.Headers.TryAddWithoutValidation("Origin", "https://www.youtube.com");
+                    r.Headers.TryAddWithoutValidation("Referer", "https://www.youtube.com/");
+                }
+                if (!string.IsNullOrWhiteSpace(userAgentOverride))
+                {
+                    r.Headers.UserAgent.Clear();
+                    r.Headers.TryAddWithoutValidation("User-Agent", userAgentOverride);
+                }
+                return r;
+            }
+
+            string effectiveUrl = url;
+            HttpResponseMessage resp;
+            using (var req = BuildDownloadRequest(effectiveUrl, maxBytes))
+            {
+                resp = await speedClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ttfbCts.Token);
+            }
+
+            // YouTube ALR (text/plain リダイレクト URL 本文) が返った場合は 1 回自動追従する
+            if (resp.IsSuccessStatusCode
+                && string.Equals(resp.Content.Headers.ContentType?.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase)
+                && effectiveUrl.Contains("googlevideo.com", StringComparison.OrdinalIgnoreCase))
+            {
+                string redirectBody = (await resp.Content.ReadAsStringAsync(ttfbCts.Token)).Trim();
+                resp.Dispose();
+                if (redirectBody.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || redirectBody.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveUrl = redirectBody;
+                    using var req2 = BuildDownloadRequest(effectiveUrl, maxBytes);
+                    resp = await speedClient.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead, ttfbCts.Token);
+                }
+                else
+                {
+                    return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", "YouTube ALR redirect empty");
+                }
+            }
+
+            using var respScope = resp;
             int code = (int)resp.StatusCode;
             if (code is not (200 or 206))
             {
                 return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", $"HTTP {code}");
             }
 
+            string respMediaType = resp.Content.Headers.ContentType?.MediaType ?? "-";
             double latencySec = sw.Elapsed.TotalSeconds;
-            string finalHost = resp.RequestMessage?.RequestUri?.Host ?? NetworkProbeService.ExtractPureHost(url);
+            string finalHost = resp.RequestMessage?.RequestUri?.Host ?? NetworkProbeService.ExtractPureHost(effectiveUrl);
 
             using var dlCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             dlCts.CancelAfter(TimeSpan.FromSeconds(DirectMaxTimeSeconds));
@@ -286,6 +370,7 @@ public sealed class SpeedTestService
             long totalBytes = 0;
             double peak = 0;
             long lastSampleBytes = 0;
+            bool dlTimedOut = false;
             var swDl = Stopwatch.StartNew();
             var swSample = Stopwatch.StartNew();
             var swUi = Stopwatch.StartNew();
@@ -321,6 +406,7 @@ public sealed class SpeedTestService
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 // 12秒上限到達は正常終了扱い（100KB超えていれば成功）
+                dlTimedOut = true;
             }
             finally
             {
@@ -349,15 +435,284 @@ public sealed class SpeedTestService
                 return new DirectDownloadResult(true, avg, peakOut, totalMb, Math.Round(latencySec, 3), Math.Round(dlSec, 2), ipVer, ipAddr, finalHost, "");
             }
 
-            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, ipVer, ipAddr, finalHost, loc.Get("Detail_DirectTimeout"));
+            string errDetail = dlTimedOut
+                ? loc.Get("Detail_DirectTimeout")
+                : $"データ不足 ({totalBytes}B / HTTP {code} / {respMediaType})";
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, ipVer, ipAddr, finalHost, errDetail);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch
+        catch (OperationCanceledException)
         {
             return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", loc.Get("Detail_DirectTimeout"));
+        }
+        catch (Exception ex)
+        {
+            string msg = ex.InnerException?.Message ?? ex.Message;
+            if (msg.Length > 80) msg = msg[..80];
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", string.IsNullOrWhiteSpace(msg) ? loc.Get("Detail_DirectTimeout") : msg);
+        }
+    }
+
+    /// <summary>WebView2 で捕捉した YouTube SABR (POST + Protobuf) リクエストを並列バースト再生して実効速度を計測する</summary>
+    public static async Task<DirectDownloadResult> MeasureYouTubeSabrPostBurstAsync(
+        HttpClient speedClient,
+        HttpClient apiClient,
+        string nodeName,
+        YouTubeCapturedRequest captured,
+        long maxBytes,
+        double maxDurationSec,
+        string measureIpMode,
+        int measureTimeoutMs,
+        int monitorIntervalMs,
+        Action<double, double, double>? onProgress,
+        CancellationToken ct)
+    {
+        var loc = LocalizationService.Instance;
+        if (captured.PostBody is not { Length: > 0 })
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", "SABR POST body empty");
+
+        string contentType = string.IsNullOrWhiteSpace(captured.ContentType)
+            ? "application/x-protobuf"
+            : captured.ContentType;
+
+        HttpRequestMessage BuildSabrPostRequest(string targetUrl)
+        {
+            var r = new HttpRequestMessage(HttpMethod.Post, targetUrl);
+            var body = new ByteArrayContent(captured.PostBody);
+            body.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            r.Content = body;
+            r.Headers.TryAddWithoutValidation("Origin", "https://www.youtube.com");
+            r.Headers.TryAddWithoutValidation("Referer", "https://www.youtube.com/");
+            if (!string.IsNullOrWhiteSpace(captured.UserAgent))
+            {
+                r.Headers.UserAgent.Clear();
+                r.Headers.TryAddWithoutValidation("User-Agent", captured.UserAgent);
+            }
+            return r;
+        }
+
+        async Task<(HttpResponseMessage? Resp, string EffectiveUrl, int StatusCode, string Error)> SendOnePostAsync(
+            string baseUrl, int rnSeq, CancellationToken token)
+        {
+            string reqUrl = AppendOrReplaceQueryParam(baseUrl, "rn", rnSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            HttpResponseMessage resp;
+            using (var req = BuildSabrPostRequest(reqUrl))
+            {
+                resp = await speedClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+            }
+
+            // ALR (text/plain リダイレクト URL) が返った場合は 1 回追従
+            if (resp.IsSuccessStatusCode
+                && string.Equals(resp.Content.Headers.ContentType?.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase))
+            {
+                string redirectBody = (await resp.Content.ReadAsStringAsync(token)).Trim();
+                resp.Dispose();
+                if (redirectBody.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || redirectBody.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var req2 = BuildSabrPostRequest(redirectBody);
+                    resp = await speedClient.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead, token);
+                    int code2 = (int)resp.StatusCode;
+                    if (code2 is not (200 or 206))
+                    {
+                        resp.Dispose();
+                        return (null, redirectBody, code2, $"HTTP {code2}");
+                    }
+                    return (resp, redirectBody, code2, "");
+                }
+                return (null, reqUrl, 200, "SABR ALR redirect empty");
+            }
+
+            int code = (int)resp.StatusCode;
+            if (code is not (200 or 206))
+            {
+                resp.Dispose();
+                return (null, reqUrl, code, $"HTTP {code}");
+            }
+            return (resp, reqUrl, code, "");
+        }
+
+        using var ttfbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ttfbCts.CancelAfter(Math.Max(1000, measureTimeoutMs));
+
+        var swTtfb = Stopwatch.StartNew();
+        int rnCounter = 100;
+        HttpResponseMessage? firstResp = null;
+        string effectiveBaseUrl = captured.Url;
+
+        try
+        {
+            var (resp1, effUrl1, _, err1) = await SendOnePostAsync(effectiveBaseUrl, Interlocked.Increment(ref rnCounter), ttfbCts.Token);
+            if (resp1 is null)
+                return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", string.IsNullOrWhiteSpace(err1) ? "SABR POST 失敗" : err1);
+
+            firstResp = resp1;
+            effectiveBaseUrl = effUrl1;
+            double latencySec = swTtfb.Elapsed.TotalSeconds;
+            string finalHost = firstResp.RequestMessage?.RequestUri?.Host ?? NetworkProbeService.ExtractPureHost(effectiveBaseUrl);
+
+            using var dlCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            dlCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(2.0, maxDurationSec) + 1.5));
+
+            var ipTask = NetworkProbeService.DetectTestedIpInfoAsync(
+                apiClient, nodeName, dlCts.Token, false, speedClient, finalHost, measureIpMode, measureTimeoutMs);
+
+            long totalBytes = 0;
+            long lastSampleBytes = 0;
+            double peak = 0;
+            int firstHttpErr = 0;
+            var swDl = Stopwatch.StartNew();
+            var swSample = Stopwatch.StartNew();
+            var swUi = Stopwatch.StartNew();
+            double uiIntervalSec = Math.Max(0.1, monitorIntervalMs / 1000.0);
+            object metricsLock = new();
+
+            void RecordBytes(int n)
+            {
+                long curTotal = Interlocked.Add(ref totalBytes, n);
+                lock (metricsLock)
+                {
+                    if (swSample.Elapsed.TotalSeconds >= 0.2)
+                    {
+                        double sample = ((curTotal - lastSampleBytes) / 1048576.0) / swSample.Elapsed.TotalSeconds;
+                        if (sample > peak) peak = sample;
+                        lastSampleBytes = curTotal;
+                        swSample.Restart();
+                    }
+
+                    if (swUi.Elapsed.TotalSeconds >= uiIntervalSec)
+                    {
+                        double curSec = Math.Max(0.05, swDl.Elapsed.TotalSeconds);
+                        double curAvg = (curTotal / 1048576.0) / curSec;
+                        onProgress?.Invoke(Math.Round(curAvg, 2), Math.Round(Math.Max(peak, curAvg), 2), Math.Round(curTotal / 1048576.0, 1));
+                        swUi.Restart();
+                    }
+                }
+
+                if (curTotal >= maxBytes || swDl.Elapsed.TotalSeconds >= maxDurationSec)
+                {
+                    try { dlCts.Cancel(); } catch { }
+                }
+            }
+
+            async Task DrainResponseAsync(HttpResponseMessage resp, CancellationToken token)
+            {
+                byte[] buf = ArrayPool<byte>.Shared.Rent(65536);
+                try
+                {
+                    await using var stream = await resp.Content.ReadAsStreamAsync(token);
+                    while (!token.IsCancellationRequested)
+                    {
+                        int n = await stream.ReadAsync(buf, token);
+                        if (n == 0) break;
+                        RecordBytes(n);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+
+            async Task RunWorkerAsync(HttpResponseMessage? initialResp)
+            {
+                try
+                {
+                    if (initialResp is not null)
+                    {
+                        using (initialResp)
+                        {
+                            await DrainResponseAsync(initialResp, dlCts.Token);
+                        }
+                    }
+
+                    int consecutiveEmpty = 0;
+                    for (int iter = 0; iter < 12 && !dlCts.IsCancellationRequested; iter++)
+                    {
+                        if (Volatile.Read(ref totalBytes) >= maxBytes || swDl.Elapsed.TotalSeconds >= maxDurationSec)
+                            break;
+
+                        long before = Volatile.Read(ref totalBytes);
+                        var (resp, _, code, _) = await SendOnePostAsync(effectiveBaseUrl, Interlocked.Increment(ref rnCounter), dlCts.Token);
+                        if (resp is null)
+                        {
+                            if (code > 0) Interlocked.CompareExchange(ref firstHttpErr, code, 0);
+                            break;
+                        }
+
+                        using (resp)
+                        {
+                            await DrainResponseAsync(resp, dlCts.Token);
+                        }
+
+                        if (Volatile.Read(ref totalBytes) - before < 4096)
+                        {
+                            if (++consecutiveEmpty >= 2) break;
+                        }
+                        else
+                        {
+                            consecutiveEmpty = 0;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+            }
+
+            // 初回レスポンスを読みつつ追加 2 ワーカー（計 3 並列）で SABR バースト計測
+            var w0 = RunWorkerAsync(firstResp);
+            firstResp = null;
+            var w1 = RunWorkerAsync(null);
+            var w2 = RunWorkerAsync(null);
+            await Task.WhenAll(w0, w1, w2);
+
+            ct.ThrowIfCancellationRequested();
+
+            string ipVer = measureIpMode.Equals("IPV6", StringComparison.OrdinalIgnoreCase) ? "IPv6" : "IPv4";
+            string ipAddr = "-";
+            try
+            {
+                var info = await ipTask;
+                ipVer = info.IpVersion;
+                ipAddr = info.IpAddress;
+                finalHost = info.Host;
+            }
+            catch { }
+
+            long finalBytes = Volatile.Read(ref totalBytes);
+            if (finalBytes > 102400)
+            {
+                double dlSec = Math.Max(swDl.Elapsed.TotalSeconds, 0.05);
+                double avg = Math.Round((finalBytes / dlSec) / 1048576.0, 2);
+                double peakOut = Math.Round(Math.Max(peak, avg), 2);
+                double totalMb = Math.Round(finalBytes / 1048576.0, 1);
+                return new DirectDownloadResult(true, avg, peakOut, totalMb, Math.Round(latencySec, 3), Math.Round(dlSec, 2), ipVer, ipAddr, finalHost, "");
+            }
+
+            string errMsg = firstHttpErr > 0
+                ? $"SABR HTTP {firstHttpErr} ({finalBytes}B)"
+                : $"SABR データ不足 ({finalBytes}B)";
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, ipVer, ipAddr, finalHost, errMsg);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            firstResp?.Dispose();
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            firstResp?.Dispose();
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", loc.Get("Detail_DirectTimeout"));
+        }
+        catch (Exception ex)
+        {
+            firstResp?.Dispose();
+            string msg = ex.InnerException?.Message ?? ex.Message;
+            if (msg.Length > 80) msg = msg[..80];
+            return new DirectDownloadResult(false, 0, 0, 0, 0, 0, "-", "-", "-", string.IsNullOrWhiteSpace(msg) ? loc.Get("Detail_DirectTimeout") : msg);
         }
     }
 

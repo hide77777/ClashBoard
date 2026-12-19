@@ -1,6 +1,7 @@
 ﻿using System;
 using MC2CheckerGui.Helpers;
 using MC2CheckerGui.ViewModels;
+using MC2CheckerGui_WinUI.Views;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -15,21 +16,18 @@ public partial class App : Application
     {
         InitializeComponent();
 
-        UnhandledException += (_, e) =>
+        UnhandledException += async (_, e) =>
         {
             e.Handled = true;
             ViewModel?.WriteFatalLogSync(e.Exception);
-            if (_window?.Content?.XamlRoot is { } root)
+            if (_window?.Content?.XamlRoot is not { } root) return;
+            try
             {
-                var dlg = new ContentDialog
-                {
-                    XamlRoot = root,
-                    Title = "Error",
-                    Content = e.Exception.Message,
-                    CloseButtonText = "OK",
-                    RequestedTheme = ElementTheme.Dark
-                };
-                _ = dlg.ShowAsync();
+                await AppDialogs.ShowInfoDialogAsync(root, "Error", e.Exception.Message);
+            }
+            catch
+            {
+                // 未処理例外ダイアログ表示中の二次クラッシュを防止
             }
         };
 

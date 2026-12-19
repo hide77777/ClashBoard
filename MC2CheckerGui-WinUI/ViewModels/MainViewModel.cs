@@ -109,6 +109,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public Func<Task<TelegramConfig?>>? ShowTelegramSetupDialogAsync { get; set; }
     public Func<string, string, Task<string?>>? ShowTextInputDialogAsync { get; set; }
     public Func<Task<bool>>? ShowYouTubeCookieRefreshDialogAsync { get; set; }
+    public Func<IYouTubeWebViewSession>? CreateYouTubeWebViewSession { get; set; }
     public Func<List<RouterProxyGroupItem>, Task<List<RouterProxyGroupItem>?>>? ShowRouterGroupPickerAsync { get; set; }
     public Func<ResultTabItem, bool>? SaveTabToFileWithDialog { get; set; }
     public Func<string, bool, Task<TabCloseSaveChoice>>? ShowSaveTabPromptAsync { get; set; }
@@ -475,6 +476,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public void SelectAllFilteredNodes()
     {
         foreach (var n in FilteredNodes) n.IsSelected = true;
+        SyncResultRowsFromAllNodes();
         PersistNodeSelectionsToProfile();
         if (ShowSelectedNodesOnly) ApplyNodeFilterImmediate();
         else UpdateSelectedCountLabel();
@@ -484,6 +486,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     public void DeselectAllFilteredNodes()
     {
         foreach (var n in FilteredNodes) n.IsSelected = false;
+        SyncResultRowsFromAllNodes();
         PersistNodeSelectionsToProfile();
         if (ShowSelectedNodesOnly) ApplyNodeFilterImmediate();
         else UpdateSelectedCountLabel();
@@ -497,9 +500,28 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         bool allSelected = matched.All(n => n.IsSelected);
         foreach (var n in matched)
             n.IsSelected = !allSelected;
+        SyncResultRowsFromAllNodes();
         PersistNodeSelectionsToProfile();
         if (ShowSelectedNodesOnly) ApplyNodeFilterImmediate();
         else UpdateSelectedCountLabel();
+    }
+
+    private void SyncResultRowsFromAllNodes()
+    {
+        var selectedSet = AllNodes
+            .Where(n => n.IsSelected)
+            .Select(n => n.Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (var tab in LeftTabs.Concat(RightTabs))
+        {
+            foreach (var r in tab.Results)
+            {
+                bool shouldSelect = selectedSet.Contains(r.Node);
+                if (r.IsSelected != shouldSelect)
+                    r.IsSelected = shouldSelect;
+            }
+        }
     }
 
     private void PersistNodeSelectionsToProfile()
@@ -557,12 +579,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         IsBusy = true;
         try
         {
-            foreach (var p in Profiles.ToList())
+            StatusBarText = Loc.Get("Status_UpdatingSub");
+            var tasks = Profiles.ToList().Select(async p =>
             {
                 p.IsUpdating = true;
                 try
                 {
-                    StatusBarText = Loc.Get("Status_UpdatingSub");
                     AppendLog(Loc.Format("Log_DownloadSubscription", p.Name));
                     byte[] bytes = await _subService.DownloadSubscriptionAsync(p);
                     AppendLog(Loc.Format("Log_SubscriptionDownloaded", p.Name, bytes.Length / 1024.0));
@@ -575,7 +597,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 {
                     p.IsUpdating = false;
                 }
-            }
+            });
+
+            await Task.WhenAll(tasks);
+
             SaveCurrentSettings();
             if (ActiveProfile is not null)
                 await ActivateProfileInternalAsync(ActiveProfile, forceDownload: false);
@@ -614,7 +639,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        profile.IsUpdating = true;
         try
         {
             byte[]? yamlBytes = null;
@@ -633,11 +657,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
             if (yamlBytes is null)
             {
-                StatusBarText = Loc.Get("Status_UpdatingSub");
-                AppendLog(Loc.Format("Log_DownloadSubscription", profile.Url));
-                yamlBytes = await _subService.DownloadSubscriptionAsync(profile);
-                AppendLog(Loc.Format("Log_SubscriptionDownloaded", profile.Name, yamlBytes.Length / 1024.0));
-                sourceLabel = forceDownload ? Loc.Get("Source_Updated") : Loc.Get("Source_Downloaded");
+                profile.IsUpdating = true;
+                try
+                {
+                    StatusBarText = Loc.Get("Status_UpdatingSub");
+                    AppendLog(Loc.Format("Log_DownloadSubscription", profile.Url));
+                    yamlBytes = await _subService.DownloadSubscriptionAsync(profile);
+                    AppendLog(Loc.Format("Log_SubscriptionDownloaded", profile.Name, yamlBytes.Length / 1024.0));
+                    sourceLabel = forceDownload ? Loc.Get("Source_Updated") : Loc.Get("Source_Downloaded");
+                }
+                finally
+                {
+                    profile.IsUpdating = false;
+                }
             }
             else
             {
@@ -874,7 +906,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     RouterApiUrl,
                     RouterSecret,
                     (g, n) => _dispatcher.TryEnqueue(() => SyncRouterGroupCurrentNode(g, n)),
+                    warn => AppendLog(warn),
                     ct);
+                foreach (var kv in _deferredTestGroupRestoreNodes)
+                {
+                    AppendLog(Loc.Format("Log_RouterGroupSwitchFmt", kv.Key, "DIRECT"));
+                }
             }
 
             if (SelectedTestMode.IsParallel)
@@ -905,14 +942,16 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 foreach (var kv in restoreMap)
                 {
+                    bool reassigned = _deferredTestGroupReassigned.Contains(kv.Key);
                     await _routerService.RestoreGroupNodeAsync(RouterApiUrl, RouterSecret, kv.Key, kv.Value);
                     SyncRouterGroupCurrentNode(kv.Key, kv.Value);
-                    if (_deferredTestGroupReassigned.Contains(kv.Key))
+                    if (reassigned)
                     {
                         if (RouterApiService.IsGroupMatch(kv.Key, "Manual"))
                             await _routerService.AssignNodeAsync(RouterApiUrl, RouterSecret, kv.Key, kv.Value, ensureMasterUsesManual: true);
                         await _routerService.CloseGroupConnectionsAsync(RouterApiUrl, RouterSecret, kv.Key);
                     }
+                    AppendLog(Loc.Format("Log_RouterGroupSwitchFmt", kv.Key, kv.Value));
                 }
             }
             _deferredTestGroupRestoreNodes = null;
@@ -1068,16 +1107,21 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         using var checkClient = LocalMihomoService.CreateProxyHttpClient(checkTimeoutSec, LocalMihomoService.SerialMixedPort);
         using var speedClient = LocalMihomoService.CreateProxyHttpClient(speedTimeoutSec, LocalMihomoService.SerialMixedPort);
 
-        string? preResolvedYtDirectUrl = null;
+        YouTubeCapturedRequest? preResolvedYtRequest = null;
         var ytCookieState = new YouTubeCookieSessionState();
+        await using IYouTubeWebViewSession? ytWebViewSession =
+            modeTag == "YT_SPEED" ? CreateYouTubeWebViewSession?.Invoke() : null;
 
         if (modeTag == "YT_SPEED")
         {
-            preResolvedYtDirectUrl = await YouTubeSpeedService.TryPreResolveStreamUrlAsync(
+            preResolvedYtRequest = await YouTubeSpeedService.TryPreResolveStreamAsync(
                 _mihomoService,
                 nodes.Select(n => n.Name).ToList(),
                 targetUrl,
                 MeasureTimeoutMs,
+                ShowYouTubeCookieRefreshDialogAsync,
+                ytWebViewSession,
+                ytCookieState,
                 msg => _dispatcher.TryEnqueue(() => AppendLog(msg)),
                 ct);
         }
@@ -1107,6 +1151,10 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 AppendLog(Loc.Format("Log_SwitchFailedFmt", nodeItem.Name));
                 continue;
+            }
+            if (modeTag == "YT_SPEED")
+            {
+                await _mihomoService.CloseAllConnectionsAsync(ct);
             }
 
             string statusKey = modeTag switch
@@ -1237,9 +1285,9 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
                     case "YT_SPEED":
                         await YouTubeSpeedService.MeasureYouTubeNodeAsync(
-                            primaryRow, targetUrl, preResolvedYtDirectUrl, speedClient, _mihomoService.ApiClient,
+                            primaryRow, targetUrl, preResolvedYtRequest, speedClient, _mihomoService.ApiClient,
                             MeasureIpMode, MeasureTimeoutMs, UiUpdateIntervalMs,
-                            ShowYouTubeCookieRefreshDialogAsync, ytCookieState,
+                            ShowYouTubeCookieRefreshDialogAsync, ytWebViewSession, ytCookieState,
                             st => Volatile.Write(ref currentStage, st),
                             msg => _dispatcher.TryEnqueue(() => AppendLog(msg)),
                             NotifyUi, ct);
@@ -1531,9 +1579,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SortDirectionState sortDir,
         out int totalRows)
     {
-        target.Clear();
         totalRows = tab?.Results.Count ?? 0;
-        if (tab is null || tab.Results.Count == 0) return false;
+        if (tab is null || tab.Results.Count == 0)
+        {
+            if (target.Count > 0) target.Clear();
+            return false;
+        }
 
         string[] incTokens = SplitFilterTokens(tab.FilterText);
         string[] excTokens = SplitFilterTokens(tab.ExcludeText);
@@ -1598,10 +1649,55 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             matchedGroups.Sort((gx, gy) => gx[0].Index.CompareTo(gy[0].Index));
         }
 
+        var desired = new List<MeasureResult>();
         foreach (var rows in matchedGroups)
         {
             foreach (var r in rows)
-                target.Add(r);
+                desired.Add(r);
+        }
+
+        // スクロール位置・選択状態を保持するため Clear() せず差分のみ反映する
+        if (target.Count == desired.Count)
+        {
+            bool identical = true;
+            for (int i = 0; i < desired.Count; i++)
+            {
+                if (!ReferenceEquals(target[i], desired[i]))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) return hasAnyFilter;
+        }
+
+        var desiredSet = new HashSet<MeasureResult>(desired);
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desiredSet.Contains(target[i]))
+                target.RemoveAt(i);
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            var item = desired[i];
+            if (i < target.Count && ReferenceEquals(target[i], item))
+                continue;
+
+            int existingIdx = -1;
+            for (int j = i + 1; j < target.Count; j++)
+            {
+                if (ReferenceEquals(target[j], item))
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+
+            if (existingIdx >= 0)
+                target.Move(existingIdx, i);
+            else
+                target.Insert(i, item);
         }
 
         return hasAnyFilter;

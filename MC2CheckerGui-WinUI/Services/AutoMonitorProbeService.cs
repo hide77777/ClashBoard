@@ -26,7 +26,6 @@ public sealed record MicroSpeedOutcome(
 /// <summary>自動監視用 Layer2 / Layer3 プローブ・マイクロ速度テスト・事前判定</summary>
 public sealed class AutoMonitorProbeService : IDisposable
 {
-    private const string BrowserUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static readonly Regex YtCountryRegex = new("\"countryCode\"\\s*:\\s*\"([A-Z]{2})\"", RegexOptions.Compiled);
     private static readonly HashSet<string> BlockedCountries = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -43,21 +42,7 @@ public sealed class AutoMonitorProbeService : IDisposable
     }
 
     private static HttpClient CreateProxyClient(int port, TimeSpan timeout)
-    {
-        var handler = new SocketsHttpHandler
-        {
-            Proxy = new WebProxy($"http://127.0.0.1:{port}"),
-            UseProxy = true,
-            ConnectTimeout = TimeSpan.FromSeconds(3),
-            SslOptions = new System.Net.Security.SslClientAuthenticationOptions
-            {
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
-            }
-        };
-        var client = new HttpClient(handler) { Timeout = timeout };
-        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserUa);
-        return client;
-    }
+        => MihomoHttpHelper.CreateProxyClient(port, timeout, ignoreSslErrors: true);
 
     private static List<(HttpMethod Method, string Url, bool IsBaseGstatic)> GetEndpointsForGroup(string groupName)
     {

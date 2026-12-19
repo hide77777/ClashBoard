@@ -36,16 +36,7 @@ public sealed class AutoMonitorMihomoService : IDisposable
 
     public AutoMonitorMihomoService()
     {
-        var handler = new SocketsHttpHandler
-        {
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        };
-        _apiClient = new HttpClient(handler)
-        {
-            BaseAddress = new Uri(ApiBaseUrl),
-            Timeout = TimeSpan.FromSeconds(5)
-        };
+        _apiClient = MihomoHttpHelper.CreateDirectApiClient(ApiBaseUrl);
     }
 
     public async Task<bool> StartOrReloadAsync(
@@ -69,7 +60,7 @@ public sealed class AutoMonitorMihomoService : IDisposable
             return false;
 
         Stop();
-        KillSamePathProcesses(AppPaths.MonitorMihomoExe);
+        LocalMihomoService.KillSamePathProcesses(AppPaths.MonitorMihomoExe);
         await Task.Delay(50, ct);
 
         Directory.CreateDirectory(AppPaths.MonitorRuntimeCacheDir);
@@ -204,8 +195,7 @@ public sealed class AutoMonitorMihomoService : IDisposable
         if (!IsRunning) return false;
         try
         {
-            string json = JsonSerializer.Serialize(new ProxySwitchPayload { Name = localNodeName }, AppJsonContext.Compact.ProxySwitchPayload);
-            using var content = new StringContent(json, Utf8NoBom, "application/json");
+            using var content = MihomoHttpHelper.CreateProxySwitchContent(localNodeName);
             using var resp = await _apiClient.PutAsync($"/proxies/{Uri.EscapeDataString(groupName)}", content, ct);
             return resp.IsSuccessStatusCode;
         }
@@ -243,28 +233,6 @@ public sealed class AutoMonitorMihomoService : IDisposable
         File.Copy(src, dst, overwrite: true);
     }
 
-    private static void KillSamePathProcesses(string exePath)
-    {
-        try
-        {
-            string fullTarget = Path.GetFullPath(exePath);
-            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exePath)))
-            {
-                try
-                {
-                    if (string.Equals(p.MainModule?.FileName, fullTarget, StringComparison.OrdinalIgnoreCase))
-                        p.Kill(entireProcessTree: true);
-                }
-                catch { }
-                finally
-                {
-                    p.Dispose();
-                }
-            }
-        }
-        catch { }
-    }
-
     private static string BuildConfigYaml(string secret, List<(string Name, string FileName, string? Suffix)> providers)
     {
         var sb = new StringBuilder();
@@ -277,15 +245,7 @@ public sealed class AutoMonitorMihomoService : IDisposable
         sb.AppendLine($"secret: \"{secret}\"");
         sb.AppendLine();
 
-        sb.AppendLine("listeners:");
-        for (int i = 0; i < MaxWorkers; i++)
-        {
-            sb.AppendLine($"  - name: MON_IN_{i}");
-            sb.AppendLine("    type: mixed");
-            sb.AppendLine($"    port: {WorkerBasePort + i}");
-            sb.AppendLine("    listen: 127.0.0.1");
-            sb.AppendLine($"    proxy: MON_GROUP_{i}");
-        }
+        MihomoHttpHelper.AppendWorkerListeners(sb, "MON_IN_", WorkerBasePort, MaxWorkers, "MON_GROUP_");
         sb.AppendLine();
 
         sb.AppendLine("proxy-providers:");
@@ -305,16 +265,7 @@ public sealed class AutoMonitorMihomoService : IDisposable
         sb.AppendLine();
 
         string useYaml = "[" + string.Join(", ", useList) + "]";
-        sb.AppendLine("proxy-groups:");
-        sb.AppendLine("  - name: MON_GROUP");
-        sb.AppendLine("    type: select");
-        sb.AppendLine($"    use: {useYaml}");
-        for (int i = 0; i < MaxWorkers; i++)
-        {
-            sb.AppendLine($"  - name: MON_GROUP_{i}");
-            sb.AppendLine("    type: select");
-            sb.AppendLine($"    use: {useYaml}");
-        }
+        MihomoHttpHelper.AppendSelectProxyGroups(sb, "MON_GROUP", "MON_GROUP_", MaxWorkers, useYaml, quoteNames: false);
         sb.AppendLine();
 
         sb.AppendLine("rules:");

@@ -659,13 +659,17 @@ public sealed partial class NetworkProbeService
             catch { return (false, 0, url, "", 0, 0); }
         }
 
-        async Task<(bool Reachable, int Code, string Body)> FetchApiAsync()
+        async Task<(bool Reachable, int Code, string Body)> FetchCloudCodeApiAsync(string endpointUrl)
         {
             try
             {
-                using var resp = await proxyClient.GetAsync("https://daily-cloudcode-pa.googleapis.com/", HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                using var req = new HttpRequestMessage(HttpMethod.Post, endpointUrl)
+                {
+                    Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json")
+                };
+                using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
                 int code = (int)resp.StatusCode;
-                string body = code == 403 ? await resp.Content.ReadAsStringAsync(cts.Token) : "";
+                string body = code is 400 or 403 ? await resp.Content.ReadAsStringAsync(cts.Token) : "";
                 return (true, code, body);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -686,14 +690,59 @@ public sealed partial class NetworkProbeService
             catch { return ("", "", 0); }
         }
 
+        // gemini.google.com だけ別国へ DNS 解鎖されていても、Google 本来の GeoIP 判定（送中 CN 等）を検出するため YouTube Premium を確認
+        async Task<(string Country, bool Restricted, int Bytes)> FetchGoogleGeoCountryAsync()
+        {
+            try
+            {
+                using var resp = await proxyClient.GetAsync("https://www.youtube.com/premium", cts.Token);
+                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
+                string body = System.Text.Encoding.UTF8.GetString(bytes);
+
+                // countryCode を最優先（INNERTUBE_CONTEXT_GL は非対応時にフォールバック "US" になりやすい）
+                string explicitCountry = "";
+                var mCountry = RxGemCountry2().Match(body);
+                if (mCountry.Success) explicitCountry = mCountry.Groups[1].Value;
+
+                string gl = explicitCountry;
+                if (string.IsNullOrEmpty(gl))
+                {
+                    var m1 = RxYtInnerGl().Match(body);
+                    if (m1.Success) gl = m1.Groups[1].Value;
+                    else
+                    {
+                        var m3 = RxYtGl().Match(body);
+                        if (m3.Success) gl = m3.Groups[1].Value;
+                    }
+                }
+
+                bool restricted = body.Contains("YouTube Premium is not available", StringComparison.OrdinalIgnoreCase)
+                                  || body.Contains("not available in your country", StringComparison.OrdinalIgnoreCase);
+
+                // 非対応ページ検出時、明示的な countryCode が取れずフォールバック "US" だけの場合は決め打ちせず不明扱いとする
+                if (restricted && string.IsNullOrEmpty(explicitCountry) && gl.Equals("US", StringComparison.OrdinalIgnoreCase))
+                    gl = "";
+
+                return (gl.ToUpperInvariant(), restricted, bytes.Length);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return ("", false, 0); }
+        }
+
         var t1 = FetchMainAsync();
-        var t2 = FetchApiAsync();
-        var t3 = FetchGeminiCountryAsync();
-        await Task.WhenAll(t1, t2, t3);
+        var t2 = FetchCloudCodeApiAsync("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+        var t3 = FetchCloudCodeApiAsync("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+        var t4 = FetchGeminiCountryAsync();
+        var t5 = FetchGoogleGeoCountryAsync();
+        var t6 = LookupNodeExitCountryAsync(proxyClient, measureIpMode, measureTimeoutMs, cts.Token);
+        await Task.WhenAll(t1, t2, t3, t4, t5, t6);
 
         var main = t1.Result;
-        var api = t2.Result;
-        var gem = t3.Result;
+        var dailyApi = t2.Result;
+        var prodApi = t3.Result;
+        var gem = t4.Result;
+        var gGeo = t5.Result;
+        string exitCountry = t6.Result;
 
         if (!main.Reachable)
         {
@@ -702,32 +751,90 @@ public sealed partial class NetworkProbeService
             return;
         }
 
-        row.TotalMb = Math.Round((main.Bytes + gem.Bytes) / 1048576.0, 2);
-        string country = gem.Country;
-        string countryDisplay = string.IsNullOrEmpty(country) ? loc.Get("Detail_Unknown") : country;
-        row.RegionCode = string.IsNullOrEmpty(country) ? "-" : country;
+        row.TotalMb = Math.Round((main.Bytes + gem.Bytes + gGeo.Bytes) / 1048576.0, 2);
+        string gemCountry = gem.Country;
+        string googleGeo = gGeo.Country;
+        bool hasExit = !string.IsNullOrEmpty(exitCountry) && exitCountry != "-";
 
-        bool blocked = (!string.IsNullOrEmpty(country) && BlockedCountryCodes.Contains(country))
-                       || (api.Reachable && api.Code == 403 && api.Body.Contains("UNSUPPORTED_LOCATION", StringComparison.OrdinalIgnoreCase))
+        static bool IsApiGeoBlocked(int code, string body) =>
+            code is 400 or 403 && (
+                body.Contains("User location is not supported", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("UNSUPPORTED_LOCATION", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("FAILED_PRECONDITION", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("not supported for the API", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("not available in your", StringComparison.OrdinalIgnoreCase));
+
+        static bool IsApiHardFailed(bool reachable, int code, string body)
+        {
+            if (!reachable) return true;
+            if (code is 429 or >= 500) return true;
+            if (code == 403 && !body.Contains("unregistered", StringComparison.OrdinalIgnoreCase)
+                && !body.Contains("UNAUTHENTICATED", StringComparison.OrdinalIgnoreCase)
+                && !body.Contains("API key", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        // HK / MO は公式対応地域のため一律除外せず、CN 等の非対応地域・Google 送中判定で NG とする
+        bool exitBlocked = hasExit && BlockedCountryCodes.Contains(exitCountry);
+        bool googleGeoBlocked = gGeo.Restricted || (!string.IsNullOrEmpty(googleGeo) && BlockedCountryCodes.Contains(googleGeo));
+        bool gemBlocked = !string.IsNullOrEmpty(gemCountry) && BlockedCountryCodes.Contains(gemCountry);
+        bool apiGeoBlocked = (dailyApi.Reachable && IsApiGeoBlocked(dailyApi.Code, dailyApi.Body))
+                             || (prodApi.Reachable && IsApiGeoBlocked(prodApi.Code, prodApi.Body));
+        bool apiFailed = IsApiHardFailed(dailyApi.Reachable, dailyApi.Code, dailyApi.Body)
+                         || IsApiHardFailed(prodApi.Reachable, prodApi.Code, prodApi.Body);
+        int failedApiCode = IsApiHardFailed(dailyApi.Reachable, dailyApi.Code, dailyApi.Body) ? dailyApi.Code : prodApi.Code;
+
+        string primaryRegion = googleGeoBlocked
+            ? googleGeo
+            : !string.IsNullOrEmpty(googleGeo)
+                ? googleGeo
+                : !string.IsNullOrEmpty(gemCountry)
+                    ? gemCountry
+                    : hasExit ? exitCountry : "";
+        string countryDisplay = string.IsNullOrEmpty(primaryRegion) ? loc.Get("Detail_Unknown") : primaryRegion;
+        row.RegionCode = string.IsNullOrEmpty(primaryRegion) ? "-" : primaryRegion;
+
+        string BuildRegionDetailLabel()
+        {
+            var parts = new List<string>();
+            if (!string.IsNullOrEmpty(googleGeo)) parts.Add($"Google:{googleGeo}");
+            else if (gGeo.Restricted) parts.Add("Google:Restricted");
+            if (hasExit && !string.Equals(exitCountry, googleGeo, StringComparison.OrdinalIgnoreCase))
+                parts.Add($"Exit:{exitCountry}");
+            if (!string.IsNullOrEmpty(gemCountry) && !string.Equals(gemCountry, googleGeo, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(gemCountry, exitCountry, StringComparison.OrdinalIgnoreCase))
+                parts.Add($"Gemini:{gemCountry}");
+            return parts.Count > 1 ? string.Join(" / ", parts) : (parts.Count == 1 ? parts[0] : countryDisplay);
+        }
+
+        bool blocked = exitBlocked
+                       || googleGeoBlocked
+                       || gemBlocked
+                       || apiGeoBlocked
                        || main.FinalUrl.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
                        || main.Body.Contains("not available in your country", StringComparison.OrdinalIgnoreCase)
                        || main.Body.Contains("not currently available in your location", StringComparison.OrdinalIgnoreCase)
+                       || main.Body.Contains("UNSUPPORTED_LOCATION", StringComparison.OrdinalIgnoreCase)
                        || main.Code == 403;
 
         if (blocked)
         {
             row.Status = "NG";
-            row.Detail = loc.Format("Detail_AgUnsupportedFmt", countryDisplay, main.Code);
+            int reasonCode = apiGeoBlocked
+                ? (IsApiGeoBlocked(dailyApi.Code, dailyApi.Body) ? dailyApi.Code : prodApi.Code)
+                : main.Code;
+            row.Detail = loc.Format("Detail_AgUnsupportedFmt", BuildRegionDetailLabel(), reasonCode);
         }
-        else if (!api.Reachable)
+        else if (apiFailed)
         {
             row.Status = "NG";
-            row.Detail = loc.Format("Detail_AgApiFailFmt", countryDisplay, api.Code);
+            row.Detail = loc.Format("Detail_AgApiFailFmt", BuildRegionDetailLabel(), failedApiCode);
         }
-        else if (main.Code is >= 200 and <= 399 && !string.IsNullOrEmpty(country))
+        else if (main.Code is >= 200 and <= 399 && !string.IsNullOrEmpty(primaryRegion))
         {
             row.Status = "OK";
-            row.Detail = loc.Format("Detail_AgOkFmt", country);
+            row.Detail = loc.Format("Detail_AgOkFmt", BuildRegionDetailLabel());
         }
         else if (main.Code is >= 200 and <= 399 && gem.FinalUrl.Contains("consent.google.com", StringComparison.OrdinalIgnoreCase))
         {
@@ -737,7 +844,7 @@ public sealed partial class NetworkProbeService
         else
         {
             row.Status = "NG";
-            row.Detail = loc.Format("Detail_AgUndeterminedFmt", countryDisplay, main.Code);
+            row.Detail = loc.Format("Detail_AgUndeterminedFmt", BuildRegionDetailLabel(), main.Code);
         }
 
         var (v4, v6) = await dohTask;

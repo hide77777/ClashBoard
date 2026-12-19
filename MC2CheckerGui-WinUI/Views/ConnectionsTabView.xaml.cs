@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using MC2CheckerGui.Helpers;
 using MC2CheckerGui.Models;
 using MC2CheckerGui.Services;
 using MC2CheckerGui.ViewModels;
@@ -29,82 +30,9 @@ public sealed partial class ConnectionsTabView : UserControl
     private bool _isDragSelectingRows;
     private int _dragSelectAnchorIndex = -1;
     private int _dragSelectCurrentIndex = -1;
-    private static readonly Dictionary<string, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource?> FlagSourceCache = new(StringComparer.OrdinalIgnoreCase);
-
-    private static Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? GetCachedFlagSource(string code)
-    {
-        if (FlagSourceCache.TryGetValue(code, out var cached))
-            return cached;
-
-        string path = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{code}.svg");
-        var src = System.IO.File.Exists(path)
-            ? new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(path))
-            : null;
-        FlagSourceCache[code] = src;
-        return src;
-    }
 
     private static void PopulateTextWithFlags(StackPanel panel, string text, Brush foreground)
-    {
-        panel.Children.Clear();
-        if (string.IsNullOrEmpty(text)) return;
-
-        var runes = text.EnumerateRunes().ToArray();
-        var sb = new System.Text.StringBuilder();
-
-        void FlushText()
-        {
-            if (sb.Length == 0) return;
-            panel.Children.Add(new TextBlock
-            {
-                Text = sb.ToString(),
-                Foreground = foreground,
-                FontSize = 12,
-                IsColorFontEnabled = true,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            sb.Clear();
-        }
-
-        for (int i = 0; i < runes.Length; i++)
-        {
-            int v = runes[i].Value;
-            if (v is >= 0x1F1E6 and <= 0x1F1FF
-                && i + 1 < runes.Length
-                && runes[i + 1].Value is >= 0x1F1E6 and <= 0x1F1FF)
-            {
-                char c1 = (char)('a' + (v - 0x1F1E6));
-                char c2 = (char)('a' + (runes[i + 1].Value - 0x1F1E6));
-                string code = $"{c1}{c2}";
-                var flagSrc = GetCachedFlagSource(code);
-                if (flagSrc is not null)
-                {
-                    FlushText();
-                    panel.Children.Add(new Image
-                    {
-                        Source = flagSrc,
-                        Width = 15,
-                        Height = 10,
-                        Stretch = Stretch.Uniform,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(0, 0, 2, 0)
-                    });
-                    i++;
-                    continue;
-                }
-            }
-
-            if (v == 0x267B && (i + 1 >= runes.Length || runes[i + 1].Value != 0xFE0F))
-            {
-                sb.Append("\u267B\uFE0F");
-                continue;
-            }
-
-            sb.Append(runes[i].ToString());
-        }
-
-        FlushText();
-    }
+        => FlagIconHelper.PopulateTextWithFlags(panel, text, foreground, flagWidth: 15, flagHeight: 10, flagRightMargin: 2);
 
     private static bool IsInsideButton(DependencyObject? source)
     {

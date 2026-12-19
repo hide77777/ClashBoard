@@ -21,6 +21,37 @@ namespace MC2CheckerGui.Services;
 public sealed class YouTubeCookieSessionState
 {
     public bool RefreshedInSession { get; set; }
+    public bool YoutubeExplodeRejected { get; set; }
+    public int PreResolvedRejectedCount { get; set; }
+}
+
+public sealed record YouTubeCapturedRequest(
+    string Url,
+    string Method,
+    byte[]? PostBody,
+    string? ContentType,
+    string? UserAgent,
+    long ObservedBytes);
+
+public sealed record YouTubeWebViewFetchResult(
+    bool Ok,
+    double AvgMbs,
+    double PeakMbs,
+    double TotalMb,
+    double LatencySec,
+    double DownloadSec,
+    string FinalHost,
+    string ErrorText);
+
+public interface IYouTubeWebViewSession : IAsyncDisposable
+{
+    Task<YouTubeCapturedRequest?> CaptureStreamRequestAsync(string videoUrl, CancellationToken ct);
+    Task<YouTubeWebViewFetchResult> MeasureViaPageFetchAsync(
+        YouTubeCapturedRequest captured,
+        long maxBytes,
+        double maxDurationSec,
+        int timeoutMs,
+        CancellationToken ct);
 }
 
 public sealed class YouTubeSpeedService
@@ -67,20 +98,27 @@ public sealed class YouTubeSpeedService
             string value = parts[6].Trim();
 
             if (string.IsNullOrEmpty(domain) || string.IsNullOrEmpty(name)) continue;
-            if (expiresUnix > 0 && expiresUnix <= nowUnix) continue;
+            if (expiresUnix > 0 && expiresUnix < nowUnix) continue;
 
             string dedupKey = $"{domain}\t{path}\t{name}";
             if (!seen.Add(dedupKey)) continue;
 
-            var c = new Cookie(name, value, path, domain)
+            try
             {
-                Secure = secure,
-                HttpOnly = httpOnly
-            };
-            if (expiresUnix > 0)
-                c.Expires = DateTimeOffset.FromUnixTimeSeconds(expiresUnix).UtcDateTime;
+                var c = new Cookie(name, value, path, domain)
+                {
+                    Secure = secure,
+                    HttpOnly = httpOnly
+                };
+                if (expiresUnix > 0)
+                    c.Expires = DateTimeOffset.FromUnixTimeSeconds(expiresUnix).UtcDateTime;
 
-            cookies.Add(c);
+                cookies.Add(c);
+            }
+            catch
+            {
+                // System.Net.Cookie の厳格な文字検証に抵触する補助 Cookie はスキップ
+            }
         }
 
         return cookies;
@@ -144,35 +182,40 @@ public sealed class YouTubeSpeedService
         return true;
     }
 
-    private static YoutubeClient CreateYoutubeClient(IReadOnlyList<Cookie>? cookies)
+    private static HttpClient CreateYouTubeProxyHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
             Proxy = new WebProxy($"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}"),
             UseProxy = true,
             UseCookies = false,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
                 RemoteCertificateValidationCallback = (_, _, _, _) => true
             }
         };
 
-        var http = new HttpClient(handler)
+        return new HttpClient(handler, disposeHandler: true)
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    }
 
-        return cookies is { Count: > 0 }
+    private static (YoutubeClient Client, HttpClient Http) CreateYoutubeClient(IReadOnlyList<Cookie>? cookies)
+    {
+        var http = CreateYouTubeProxyHttpClient();
+        var yt = cookies is { Count: > 0 }
             ? new YoutubeClient(http, cookies)
             : new YoutubeClient(http);
+        return (yt, http);
     }
 
     private static IStreamInfo? SelectBestSpeedTestStream(StreamManifest manifest)
     {
         var videoOnly = manifest.GetVideoOnlyStreams()
-            .Where(s => s.VideoResolution.Height <= 1080)
+            .Where(s => s.VideoQuality.MaxHeight <= 1080)
             .OrderByDescending(s => s.Bitrate.BitsPerSecond)
             .FirstOrDefault();
         if (videoOnly is not null) return videoOnly;
@@ -187,139 +230,30 @@ public sealed class YouTubeSpeedService
             .FirstOrDefault();
     }
 
-    public static async Task<string?> TryPreResolveStreamUrlAsync(
-        LocalMihomoService mihomo,
-        IReadOnlyList<string> candidateNodes,
-        string videoUrl,
-        int measureTimeoutMs,
-        Action<string> log,
-        CancellationToken ct)
-    {
-        var videoId = VideoId.TryParse(videoUrl);
-        if (videoId is null) return null;
-
-        int maxTries = Math.Min(3, candidateNodes.Count);
-        int manifestTimeoutMs = Math.Max(6000, measureTimeoutMs);
-
-        for (int i = 0; i < maxTries; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-            string node = candidateNodes[i];
-            if (!await mihomo.SwitchNodeAsync("TEST_GROUP", node, 40, ct))
-                continue;
-
-            try
-            {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(manifestTimeoutMs);
-
-                var yt = CreateYoutubeClient(null);
-                var manifest = await yt.Videos.Streams.GetManifestAsync(videoId.Value, cts.Token);
-                var streamInfo = SelectBestSpeedTestStream(manifest);
-                if (streamInfo is null) continue;
-
-                if (streamInfo.Url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
-                {
-                    log($"[事前解析] {node}: HLS形式のため個別計測へ切替");
-                    continue;
-                }
-
-                log($"[事前解析] 直リンク取得成功 ({node} / {streamInfo.Container.Name})");
-                return streamInfo.Url;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                if (ex.Message.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase))
-                {
-                    log($"[事前解析] フォーマット取得不可のため中断: {ex.Message}");
-                    break;
-                }
-            }
-        }
-        return null;
-    }
-
-    public static async Task MeasureYouTubeNodeAsync(
-        MeasureResult row,
-        string videoUrl,
-        string? preResolvedDirectUrl,
-        HttpClient speedClient,
-        HttpClient apiClient,
-        string measureIpMode,
-        int measureTimeoutMs,
-        int monitorIntervalMs,
+    private static async Task<T> ExecuteWithYtCookieFallbackAsync<T>(
+        Func<IReadOnlyList<Cookie>?, Task<T>> executeAsync,
+        Func<T, bool> isSuccess,
+        Func<T, string> getError,
         Func<Task<bool>>? refreshCookiesAsync,
         YouTubeCookieSessionState cookieSessionState,
-        Action<string> setStageText,
-        Action<string> log,
-        Action onUiUpdate,
-        CancellationToken ct)
+        Action<string> log)
     {
-        var loc = LocalizationService.Instance;
+        var res = await executeAsync(null);
+        if (isSuccess(res) || !IsBotBlockedError(getError(res)))
+            return res;
 
-        // 1. 事前解析直リンクがあれば Direct DL を優先
-        if (!string.IsNullOrEmpty(preResolvedDirectUrl))
-        {
-            setStageText(loc.Get("Stage_YtConnectingCdn"));
-            var directRes = await SpeedTestService.MeasureDirectDownloadAsync(
-                speedClient, apiClient, row.Node, preResolvedDirectUrl, YtTargetMaxBytes,
-                measureIpMode, measureTimeoutMs, monitorIntervalMs,
-                (avg, peak, mb) =>
-                {
-                    row.AvgSpeed = avg;
-                    row.PeakSpeed = peak;
-                    row.TotalMb = mb;
-                    setStageText(loc.Format("Stage_YtReceivingFmt", mb));
-                    onUiUpdate();
-                },
-                ct);
-
-            if (directRes.Ok)
-            {
-                row.Status = "OK";
-                row.AvgSpeed = directRes.AvgMbs;
-                row.PeakSpeed = directRes.PeakMbs;
-                row.TotalMb = directRes.TotalMb;
-                row.StartupSec = Math.Round(directRes.LatencySec, 2);
-
-                double ms = Math.Round(directRes.LatencySec * 1000.0, 0);
-                if (directRes.IpVersion == "IPv6")
-                {
-                    row.Ipv6 = directRes.IpAddress;
-                    row.Ipv6Host = directRes.FinalHost;
-                    row.Ipv6LatencyMs = ms;
-                }
-                else
-                {
-                    row.Ipv4 = directRes.IpAddress;
-                    row.Ipv4Host = directRes.FinalHost;
-                    row.Ipv4LatencyMs = ms;
-                }
-
-                string tText = RegionMatcher.FormatDetailTraffic(directRes.TotalMb, row.Node, loc.Get("Detail_TrafficWithActualFmt"));
-                row.Detail = $"[{directRes.IpVersion}] {tText} (Direct) DL時間：{directRes.DownloadSec:F1} s";
-                return;
-            }
-        }
-
-        // 2. 個別 YoutubeExplode バースト計測 + Bot 判定 Cookie フォールバック
-        var (ok, errText) = await MeasureYouTubeBurstCoreAsync(
-            row, videoUrl, null, speedClient, apiClient, measureIpMode, measureTimeoutMs, monitorIntervalMs, setStageText, onUiUpdate, ct);
-
-        if (ok || !IsBotBlockedError(errText))
-        {
-            if (!ok) ApplyFailure(row, errText);
-            return;
-        }
-
-        // Bot 判定時フォールバック 1: 現行 Cookie またはバックアップから復元
+        // フォールバック 1: 現行 Cookie（無ければバックアップから復元）
+        bool restoredBeforeRetry = false;
         if (!File.Exists(AppPaths.YouTubeCookiesFile) && File.Exists(AppPaths.YouTubeCookiesBackupFile))
         {
-            try { File.Copy(AppPaths.YouTubeCookiesBackupFile, AppPaths.YouTubeCookiesFile, overwrite: true); } catch { }
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.YouTubeCookiesFile)!);
+                File.Copy(AppPaths.YouTubeCookiesBackupFile, AppPaths.YouTubeCookiesFile, overwrite: true);
+                restoredBeforeRetry = true;
+                log("[Cookie] tools\\youtube_cookies.txt が見つからないため tools\\bak\\youtube_cookies.txt から復元しました");
+            }
+            catch { }
         }
 
         if (File.Exists(AppPaths.YouTubeCookiesFile))
@@ -327,19 +261,15 @@ public sealed class YouTubeSpeedService
             var cookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
             if (cookies.Count > 0)
             {
-                log("[Cookie] Bot判定検出のため保存済み Cookie で再試行します...");
-                (ok, errText) = await MeasureYouTubeBurstCoreAsync(
-                    row, videoUrl, cookies, speedClient, apiClient, measureIpMode, measureTimeoutMs, monitorIntervalMs, setStageText, onUiUpdate, ct);
-                if (ok || !IsBotBlockedError(errText))
-                {
-                    if (!ok) ApplyFailure(row, errText);
-                    return;
-                }
+                log($"[Cookie] Bot判定検出 -> youtube_cookies.txt ({cookies.Count}件) で再試行します...");
+                res = await executeAsync(cookies);
+                if (isSuccess(res) || !IsCookieRetryableError(getError(res)))
+                    return res;
             }
         }
 
-        // Bot 判定時フォールバック 2: バックアップが現行と異なる場合置換して再試行
-        if (File.Exists(AppPaths.YouTubeCookiesBackupFile))
+        // フォールバック 2: バックアップが現行と異なる場合置換して再試行
+        if (!restoredBeforeRetry && File.Exists(AppPaths.YouTubeCookiesBackupFile))
         {
             bool differs = !File.Exists(AppPaths.YouTubeCookiesFile)
                 || !File.ReadAllBytes(AppPaths.YouTubeCookiesFile).SequenceEqual(File.ReadAllBytes(AppPaths.YouTubeCookiesBackupFile));
@@ -351,38 +281,329 @@ public sealed class YouTubeSpeedService
                     var bakCookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
                     if (bakCookies.Count > 0)
                     {
-                        log("[Cookie] バックアップ Cookie を復元して再試行します...");
-                        (ok, errText) = await MeasureYouTubeBurstCoreAsync(
-                            row, videoUrl, bakCookies, speedClient, apiClient, measureIpMode, measureTimeoutMs, monitorIntervalMs, setStageText, onUiUpdate, ct);
-                        if (ok || !IsBotBlockedError(errText))
-                        {
-                            if (!ok) ApplyFailure(row, errText);
-                            return;
-                        }
+                        log("[Cookie] 制限が継続 -> バックアップ Cookie で置き換えて再試行します...");
+                        res = await executeAsync(bakCookies);
+                        if (isSuccess(res) || !IsCookieRetryableError(getError(res)))
+                            return res;
                     }
                 }
                 catch { }
             }
         }
 
-        // Bot 判定時フォールバック 3: セッション中最大1回の Cookie 更新
+        // フォールバック 3: セッション中最大1回の WebView2 Cookie 自動更新（切れていればログインウィンドウ表示）
         if (!cookieSessionState.RefreshedInSession && refreshCookiesAsync is not null)
         {
             cookieSessionState.RefreshedInSession = true;
-            log("[Cookie] YouTube Cookie の更新を試行します...");
+            log($"[Cookie] WebView2 で最新 YouTube Cookie の自動更新を試行します... (前回: {getError(res)})");
             if (await refreshCookiesAsync())
             {
                 var freshCookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
                 if (freshCookies.Count > 0)
                 {
-                    (ok, errText) = await MeasureYouTubeBurstCoreAsync(
-                        row, videoUrl, freshCookies, speedClient, apiClient, measureIpMode, measureTimeoutMs, monitorIntervalMs, setStageText, onUiUpdate, ct);
-                    if (ok) return;
+                    log($"[Cookie] 更新した youtube_cookies.txt ({freshCookies.Count}件) で再試行します...");
+                    res = await executeAsync(freshCookies);
                 }
             }
         }
 
-        ApplyFailure(row, errText);
+        return res;
+    }
+
+    public static async Task<YouTubeCapturedRequest?> TryPreResolveStreamAsync(
+        LocalMihomoService mihomo,
+        IReadOnlyList<string> candidateNodes,
+        string videoUrl,
+        int measureTimeoutMs,
+        Func<Task<bool>>? refreshCookiesAsync,
+        IYouTubeWebViewSession? webViewSession,
+        YouTubeCookieSessionState cookieSessionState,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        var videoId = VideoId.TryParse(videoUrl?.Trim() ?? "");
+        if (videoId is null) return null;
+
+        int maxTries = Math.Min(3, candidateNodes.Count);
+        int manifestTimeoutMs = Math.Max(6000, measureTimeoutMs);
+
+        for (int i = 0; i < maxTries; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string node = candidateNodes[i];
+            if (!await mihomo.SwitchNodeAsync("TEST_GROUP", node, 40, ct))
+                continue;
+            await mihomo.CloseAllConnectionsAsync(ct);
+
+            if (!cookieSessionState.YoutubeExplodeRejected)
+            {
+                var resolved = await ExecuteWithYtCookieFallbackAsync(
+                    async cookies =>
+                    {
+                        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        cts.CancelAfter(manifestTimeoutMs);
+                        var (yt, http) = CreateYoutubeClient(cookies);
+                        using (http)
+                        {
+                            try
+                            {
+                                var manifest = await yt.Videos.Streams.GetManifestAsync(videoId.Value, cts.Token);
+                                var streamInfo = SelectBestSpeedTestStream(manifest);
+                                if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
+                                    return (Ok: false, Url: "", Container: "", Error: "再生可能なストリームが見つかりませんでした");
+                                if (streamInfo.Url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
+                                    return (Ok: false, Url: "", Container: "", Error: "HLS(m3u8) 形式のため個別計測へ切替");
+                                return (Ok: true, Url: streamInfo.Url, Container: streamInfo.Container.Name, Error: "");
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                            catch (OperationCanceledException)
+                            {
+                                return (Ok: false, Url: "", Container: "", Error: "ストリーム URL 解決タイムアウト");
+                            }
+                            catch (Exception ex)
+                            {
+                                return (Ok: false, Url: "", Container: "", Error: ex.Message);
+                            }
+                        }
+                    },
+                    r => r.Ok,
+                    r => r.Error,
+                    refreshCookiesAsync,
+                    cookieSessionState,
+                    log);
+
+                if (resolved.Ok)
+                {
+                    log($"[事前解析] 直リンク取得成功 ({node} / {resolved.Container})");
+                    return new YouTubeCapturedRequest(resolved.Url, "GET", null, null, null, 0);
+                }
+
+                // Cookie 更新後でも Bot 判定・400 等で拒否された場合は以降のノードでムダな YoutubeExplode 再試行を省く
+                if (IsCookieRetryableError(resolved.Error))
+                    cookieSessionState.YoutubeExplodeRejected = true;
+
+                if (resolved.Error.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase))
+                {
+                    log($"[事前解析] フォーマット取得不可のため中断: {resolved.Error}");
+                    break;
+                }
+            }
+
+            if (webViewSession is not null)
+            {
+                log($"[事前解析] WebView2 経由でストリーム取得を試行します ({node})...");
+                var captured = await webViewSession.CaptureStreamRequestAsync(videoUrl!.Trim(), ct);
+                if (captured is not null && !string.IsNullOrWhiteSpace(captured.Url))
+                {
+                    string kind = captured.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                        ? $"SABR POST / {captured.ObservedBytes / 1024}KB"
+                        : "GET";
+                    log($"[事前解析] WebView2 ストリーム取得成功 ({node} / {kind})");
+                    return captured;
+                }
+            }
+
+            log($"[事前解析] {node}: ストリーム取得失敗");
+        }
+        return null;
+    }
+
+    public static async Task MeasureYouTubeNodeAsync(
+        MeasureResult row,
+        string videoUrl,
+        YouTubeCapturedRequest? preResolvedRequest,
+        HttpClient speedClient,
+        HttpClient apiClient,
+        string measureIpMode,
+        int measureTimeoutMs,
+        int monitorIntervalMs,
+        Func<Task<bool>>? refreshCookiesAsync,
+        IYouTubeWebViewSession? webViewSession,
+        YouTubeCookieSessionState cookieSessionState,
+        Action<string> setStageText,
+        Action<string> log,
+        Action onUiUpdate,
+        CancellationToken ct)
+    {
+        var loc = LocalizationService.Instance;
+
+        void ApplySuccess(
+            double avgMbs,
+            double peakMbs,
+            double totalMb,
+            double latencySec,
+            double downloadSec,
+            string ipVersion,
+            string ipAddress,
+            string finalHost,
+            string tagLabel)
+        {
+            row.Status = "OK";
+            row.AvgSpeed = avgMbs;
+            row.PeakSpeed = peakMbs;
+            row.TotalMb = totalMb;
+            row.StartupSec = Math.Round(latencySec, 2);
+
+            double ms = Math.Round(latencySec * 1000.0, 0);
+            if (ipVersion == "IPv6")
+            {
+                row.Ipv6 = ipAddress;
+                row.Ipv6Host = finalHost;
+                row.Ipv6LatencyMs = ms;
+            }
+            else
+            {
+                row.Ipv4 = ipAddress;
+                row.Ipv4Host = finalHost;
+                row.Ipv4LatencyMs = ms;
+            }
+
+            string tText = RegionMatcher.FormatDetailTraffic(totalMb, row.Node, loc.Get("Detail_TrafficWithActualFmt"));
+            row.Detail = $"[{ipVersion}] {tText} ({tagLabel}) DL時間：{downloadSec:F1} s";
+        }
+
+        async Task<(bool Ok, string Error)> TryMeasureCapturedViaHttpClientAsync(YouTubeCapturedRequest captured, string tagLabel)
+        {
+            setStageText(loc.Get("Stage_YtConnectingCdn"));
+            DirectDownloadResult directRes;
+            if (captured.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) && captured.PostBody is { Length: > 0 })
+            {
+                directRes = await SpeedTestService.MeasureYouTubeSabrPostBurstAsync(
+                    speedClient, apiClient, row.Node, captured, YtTargetMaxBytes, YtMaxDurationSeconds,
+                    measureIpMode, measureTimeoutMs, monitorIntervalMs,
+                    (avg, peak, mb) =>
+                    {
+                        row.AvgSpeed = avg;
+                        row.PeakSpeed = peak;
+                        row.TotalMb = mb;
+                        setStageText(loc.Format("Stage_YtReceivingFmt", mb));
+                        onUiUpdate();
+                    },
+                    ct);
+            }
+            else
+            {
+                directRes = await SpeedTestService.MeasureDirectDownloadAsync(
+                    speedClient, apiClient, row.Node, captured.Url, YtTargetMaxBytes,
+                    measureIpMode, measureTimeoutMs, monitorIntervalMs,
+                    (avg, peak, mb) =>
+                    {
+                        row.AvgSpeed = avg;
+                        row.PeakSpeed = peak;
+                        row.TotalMb = mb;
+                        setStageText(loc.Format("Stage_YtReceivingFmt", mb));
+                        onUiUpdate();
+                    },
+                    ct,
+                    userAgentOverride: captured.UserAgent);
+            }
+
+            if (!directRes.Ok) return (false, directRes.ErrorText);
+
+            ApplySuccess(
+                directRes.AvgMbs,
+                directRes.PeakMbs,
+                directRes.TotalMb,
+                directRes.LatencySec,
+                directRes.DownloadSec,
+                directRes.IpVersion,
+                directRes.IpAddress,
+                directRes.FinalHost,
+                tagLabel);
+            return (true, "");
+        }
+
+        async Task<(bool Ok, string Error)> TryMeasureCapturedViaWebViewFetchAsync(YouTubeCapturedRequest captured)
+        {
+            if (webViewSession is null) return (false, "WebView2 unavailable");
+            setStageText(loc.Get("Stage_YtConnectingCdn"));
+            var fetchRes = await webViewSession.MeasureViaPageFetchAsync(
+                captured, YtTargetMaxBytes, YtMaxDurationSeconds, measureTimeoutMs, ct);
+            if (!fetchRes.Ok) return (false, fetchRes.ErrorText);
+
+            string ipVer = measureIpMode.Equals("IPV6", StringComparison.OrdinalIgnoreCase) ? "IPv6" : "IPv4";
+            string ipAddr = "-";
+            string finalHost = string.IsNullOrWhiteSpace(fetchRes.FinalHost) ? "googlevideo.com" : fetchRes.FinalHost;
+            try
+            {
+                var info = await NetworkProbeService.DetectTestedIpInfoAsync(
+                    apiClient, row.Node, ct, false, speedClient, finalHost, measureIpMode, measureTimeoutMs);
+                ipVer = info.IpVersion;
+                ipAddr = info.IpAddress;
+                finalHost = info.Host;
+            }
+            catch { }
+
+            ApplySuccess(
+                fetchRes.AvgMbs,
+                fetchRes.PeakMbs,
+                fetchRes.TotalMb,
+                fetchRes.LatencySec,
+                fetchRes.DownloadSec,
+                ipVer,
+                ipAddr,
+                finalHost,
+                "WebView Fetch");
+            return (true, "");
+        }
+
+        string lastDirectErr = "";
+
+        // 1. 事前解析リクエストがあり、IP バインド拒否が連続していなければ Direct DL を優先
+        if (preResolvedRequest is not null && cookieSessionState.PreResolvedRejectedCount < 2)
+        {
+            string tag = preResolvedRequest.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) ? "Direct SABR" : "Direct";
+            var (dOk, dErr) = await TryMeasureCapturedViaHttpClientAsync(preResolvedRequest, tag);
+            if (dOk) return;
+            cookieSessionState.PreResolvedRejectedCount++;
+            lastDirectErr = dErr;
+        }
+
+        // 2. YoutubeExplode がこのセッションで拒否されていない場合のみ個別 YoutubeExplode を試行
+        string errText = lastDirectErr;
+        if (!cookieSessionState.YoutubeExplodeRejected)
+        {
+            bool ok;
+            (ok, errText) = await ExecuteWithYtCookieFallbackAsync(
+                cookies => MeasureYouTubeBurstCoreAsync(
+                    row, videoUrl, cookies, speedClient, apiClient, measureIpMode, measureTimeoutMs, monitorIntervalMs, setStageText, onUiUpdate, ct),
+                r => r.Ok,
+                r => r.ErrorText,
+                refreshCookiesAsync,
+                cookieSessionState,
+                log);
+
+            if (ok) return;
+            if (IsCookieRetryableError(errText))
+                cookieSessionState.YoutubeExplodeRejected = true;
+        }
+
+        // 3. このノード経由の再利用 WebView2 でストリームリクエストを捕捉して計測
+        if (webViewSession is not null)
+        {
+            setStageText(loc.Get("Stage_YtFetchingM3u8"));
+            var nodeCaptured = await webViewSession.CaptureStreamRequestAsync(videoUrl.Trim(), ct);
+            if (nodeCaptured is not null && !string.IsNullOrWhiteSpace(nodeCaptured.Url))
+            {
+                string tag = nodeCaptured.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) ? "WebView SABR" : "WebView";
+                var (wOk, wErr) = await TryMeasureCapturedViaHttpClientAsync(nodeCaptured, tag);
+                if (wOk) return;
+
+                // HttpClient リプレイが弾かれた場合、同じ開いたままの WebView2 ページ内 fetch で計測
+                var (fOk, fErr) = await TryMeasureCapturedViaWebViewFetchAsync(nodeCaptured);
+                if (fOk) return;
+
+                errText = string.IsNullOrWhiteSpace(wErr)
+                    ? (string.IsNullOrWhiteSpace(fErr) ? "WebView Direct DL 失敗" : fErr)
+                    : $"WebView DL: {wErr}";
+            }
+            else if (string.IsNullOrWhiteSpace(errText))
+            {
+                errText = "WebView2 ストリームURL取得失敗";
+            }
+        }
+
+        ApplyFailure(row, string.IsNullOrWhiteSpace(errText) ? loc.Get("Detail_DirectTimeout") : errText);
     }
 
     private static bool IsBotBlockedError(string err) =>
@@ -392,6 +613,12 @@ public sealed class YouTubeSpeedService
         || err.Contains("403", StringComparison.OrdinalIgnoreCase)
         || err.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)
         || err.Contains("unplayable", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCookieRetryableError(string err) =>
+        IsBotBlockedError(err)
+        || err.Contains("400", StringComparison.OrdinalIgnoreCase)
+        || err.Contains("Bad Request", StringComparison.OrdinalIgnoreCase)
+        || err.Contains("reloaded", StringComparison.OrdinalIgnoreCase);
 
     private static void ApplyFailure(MeasureResult row, string errText)
     {
@@ -416,7 +643,7 @@ public sealed class YouTubeSpeedService
         CancellationToken ct)
     {
         var loc = LocalizationService.Instance;
-        var videoId = VideoId.TryParse(videoUrl);
+        var videoId = VideoId.TryParse(videoUrl?.Trim() ?? "");
         if (videoId is null)
             return (false, loc.Get("Detail_TgUrlInvalid"));
 
@@ -426,15 +653,16 @@ public sealed class YouTubeSpeedService
         var swTotal = Stopwatch.StartNew();
         try
         {
-            var yt = CreateYoutubeClient(cookies);
+            var (yt, ytHttp) = CreateYoutubeClient(cookies);
+            using var _ = ytHttp;
 
             lastStage = loc.Get("Stage_YtFetchingM3u8");
             setStageText(lastStage);
 
             using var manifestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             manifestCts.CancelAfter(Math.Max(6000, measureTimeoutMs));
-            var manifest = await yt.Videos.Streams.GetManifestAsync(videoId.Value, manifestCts.Token);
 
+            var manifest = await yt.Videos.Streams.GetManifestAsync(videoId.Value, manifestCts.Token);
             var streamInfo = SelectBestSpeedTestStream(manifest);
             if (streamInfo is null)
                 return (false, "No playable stream found");
@@ -573,7 +801,7 @@ public sealed class YouTubeSpeedService
         }
         catch (Exception ex)
         {
-            return (false, ex.Message);
+            return (false, $"{ex.Message} ({lastStage})");
         }
     }
 }
