@@ -35,12 +35,7 @@ public sealed class RouterApiService : IDisposable
 
     public RouterApiService()
     {
-        var handler = new SocketsHttpHandler
-        {
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        };
-        _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+        _client = MihomoHttpHelper.CreateDirectApiClient();
     }
 
     private static HttpRequestMessage CreateRequest(HttpMethod method, string baseUrl, string path, string? secret, HttpContent? content = null)
@@ -127,8 +122,7 @@ public sealed class RouterApiService : IDisposable
 
     public async Task<bool> SwitchGroupNodeAsync(string baseUrl, string? secret, string groupName, string nodeName, CancellationToken ct = default)
     {
-        string json = JsonSerializer.Serialize(new ProxySwitchPayload { Name = nodeName }, AppJsonContext.Compact.ProxySwitchPayload);
-        using var content = new StringContent(json, Utf8NoBom, "application/json");
+        using var content = MihomoHttpHelper.CreateProxySwitchContent(nodeName);
         using var req = CreateRequest(HttpMethod.Put, baseUrl, $"/proxies/{Uri.EscapeDataString(groupName)}", secret, content);
         using var resp = await _client.SendAsync(req, ct);
         return resp.IsSuccessStatusCode;
@@ -163,8 +157,7 @@ public sealed class RouterApiService : IDisposable
         }
 
         string candidate = ResolveBestMatchingNode(allNodes, rawNodeName);
-        string json = JsonSerializer.Serialize(new ProxySwitchPayload { Name = candidate }, AppJsonContext.Compact.ProxySwitchPayload);
-        using var putContent = new StringContent(json, Utf8NoBom, "application/json");
+        using var putContent = MihomoHttpHelper.CreateProxySwitchContent(candidate);
         using var putReq = CreateRequest(HttpMethod.Put, baseUrl, $"/proxies/{Uri.EscapeDataString(groupName)}", secret, putContent);
         using var putResp = await _client.SendAsync(putReq, ct);
 
@@ -207,27 +200,72 @@ public sealed class RouterApiService : IDisposable
         var exact = all.FirstOrDefault(n => string.Equals(n, raw, StringComparison.OrdinalIgnoreCase));
         if (exact is not null) return exact;
 
-        // 2. 末尾の [..] 接尾辞を除去して一致
+        // 先頭の国旗絵文字（Regional Indicator ペア / サブディビジョン旗 / Variation Selector）と空白を除去
+        static string StripLeadingFlags(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            var runes = s.EnumerateRunes().ToArray();
+            int i = 0;
+            while (i < runes.Length)
+            {
+                int v = runes[i].Value;
+                if (v is >= 0x1F1E6 and <= 0x1F1FF
+                    && i + 1 < runes.Length
+                    && runes[i + 1].Value is >= 0x1F1E6 and <= 0x1F1FF)
+                {
+                    i += 2;
+                    continue;
+                }
+                if (v == 0x1F3F4)
+                {
+                    i++;
+                    while (i < runes.Length && runes[i].Value is >= 0xE0020 and <= 0xE007F)
+                        i++;
+                    continue;
+                }
+                if (v is 0xFE0F or 0x200D || Rune.IsWhiteSpace(runes[i]))
+                {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            if (i == 0) return s;
+            var sb = new StringBuilder();
+            for (; i < runes.Length; i++) sb.Append(runes[i].ToString());
+            return sb.ToString().TrimStart();
+        }
+
+        // 末尾の [..] 接尾辞を除去
         static string StripBracketSuffix(string s)
         {
             int idx = s.LastIndexOf(" [", StringComparison.Ordinal);
             return (idx > 0 && s.EndsWith(']')) ? s[..idx].Trim() : s;
         }
-        string strippedRaw = StripBracketSuffix(raw);
-        var strippedMatch = all.FirstOrDefault(n => string.Equals(StripBracketSuffix(n), strippedRaw, StringComparison.OrdinalIgnoreCase));
-        if (strippedMatch is not null) return strippedMatch;
 
-        // 3. raw+" " 前方一致 / " "+raw 後方一致の最短
+        static string NormalizeNodeName(string s) => StripLeadingFlags(StripBracketSuffix(s)).Trim();
+
+        // 2. 末尾の [..] 接尾辞と先頭の国旗を除去して一致
+        string normRaw = NormalizeNodeName(raw);
+        string rawNoFlags = StripLeadingFlags(raw).Trim();
+        var normMatch = all.FirstOrDefault(n =>
+            string.Equals(NormalizeNodeName(n), normRaw, StringComparison.OrdinalIgnoreCase));
+        if (normMatch is not null) return normMatch;
+
+        // 3. 国旗を除いた名前で前方一致 / 後方一致の最短
         var affixes = all
-            .Where(n => n.StartsWith(raw + " ", StringComparison.OrdinalIgnoreCase)
-                     || n.EndsWith(" " + raw, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(n => n.Length)
+            .Select(n => (Original: n, NoFlags: StripLeadingFlags(n).Trim()))
+            .Where(x => x.NoFlags.StartsWith(rawNoFlags + " ", StringComparison.OrdinalIgnoreCase)
+                     || x.NoFlags.EndsWith(" " + rawNoFlags, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(x => x.NoFlags.Length)
+            .Select(x => x.Original)
             .FirstOrDefault();
         if (affixes is not null) return affixes;
 
-        // 4. 部分一致の最短
+        // 4. 部分一致の最短（生文字列・国旗除去後の両方）
         var partial = all
-            .Where(n => n.Contains(raw, StringComparison.OrdinalIgnoreCase))
+            .Where(n => n.Contains(raw, StringComparison.OrdinalIgnoreCase)
+                     || (!string.IsNullOrEmpty(normRaw) && NormalizeNodeName(n).Contains(normRaw, StringComparison.OrdinalIgnoreCase)))
             .OrderBy(n => n.Length)
             .FirstOrDefault();
         if (partial is not null) return partial;
@@ -298,6 +336,7 @@ public sealed class RouterApiService : IDisposable
         string baseUrl,
         string? secret,
         Action<string, string>? onGroupSwitched = null,
+        Action<string>? onWarning = null,
         CancellationToken ct = default)
     {
         var saved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -306,7 +345,7 @@ public sealed class RouterApiService : IDisposable
         try
         {
             var allGroups = await FetchAllSelectableGroupsAsync(baseUrl, secret, ct);
-            bool anySwitched = false;
+            var switchedGroups = new List<string>();
 
             foreach (string target in ProtectedTestGroups)
             {
@@ -320,16 +359,29 @@ public sealed class RouterApiService : IDisposable
                 if (await SwitchGroupNodeAsync(baseUrl, secret, matched.GroupName, "DIRECT", ct))
                 {
                     saved[matched.GroupName] = current;
+                    switchedGroups.Add(matched.GroupName);
                     onGroupSwitched?.Invoke(matched.GroupName, "DIRECT");
-                    anySwitched = true;
+                }
+                else
+                {
+                    onWarning?.Invoke($"[{matched.GroupName}] DIRECT 切替に失敗しました");
                 }
             }
 
-            if (anySwitched)
+            if (switchedGroups.Count > 0)
+            {
+                foreach (string g in switchedGroups)
+                {
+                    await CloseGroupConnectionsAsync(baseUrl, secret, g, ct);
+                }
                 await Task.Delay(300, ct);
+            }
         }
         catch (OperationCanceledException) { throw; }
-        catch { /* 失敗は警告ログのみで続行 */ }
+        catch (Exception ex)
+        {
+            onWarning?.Invoke($"DIRECT 一時切替に失敗しました: {ex.Message}");
+        }
 
         return saved;
     }

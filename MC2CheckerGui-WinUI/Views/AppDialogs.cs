@@ -50,6 +50,58 @@ public static class AppDialogs
         }
     }
 
+    public static async Task ShowInfoDialogAsync(XamlRoot xamlRoot, string title, string message)
+    {
+        var dlg = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = title,
+            Content = message,
+            CloseButtonText = "OK",
+            RequestedTheme = ElementTheme.Dark
+        };
+        await ShowDialogSerializedAsync(dlg);
+    }
+
+    public static async Task<bool> ShowConfirmDialogAsync(XamlRoot xamlRoot, string title, string message)
+    {
+        var (yes, no, _) = LocalizationService.Instance.GetDialogButtons();
+        var dlg = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = title,
+            Content = message,
+            PrimaryButtonText = yes,
+            CloseButtonText = no,
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = ElementTheme.Dark
+        };
+        var res = await ShowDialogSerializedAsync(dlg);
+        return res == ContentDialogResult.Primary;
+    }
+
+    public static async Task<string?> ShowTextInputDialogAsync(XamlRoot xamlRoot, string title, string prompt)
+    {
+        var (_, _, cancel) = LocalizationService.Instance.GetDialogButtons();
+        var tb = new TextBox { PlaceholderText = prompt };
+        var dlg = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = title,
+            Content = new StackPanel
+            {
+                Spacing = 8,
+                Children = { new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap }, tb }
+            },
+            PrimaryButtonText = "OK",
+            CloseButtonText = cancel,
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = ElementTheme.Dark
+        };
+        var res = await ShowDialogSerializedAsync(dlg);
+        return res == ContentDialogResult.Primary ? tb.Text : null;
+    }
+
     // §4.4 MC2 グループ追加ダイアログ (440x480)
     public static async Task<List<RouterProxyGroupItem>?> ShowRouterGroupPickerDialogAsync(
         XamlRoot xamlRoot,
@@ -1125,10 +1177,12 @@ public static class AppDialogs
     // §3.6 YouTube Cookie WebView2 ログイン + cookies.txt インポートウィンドウ
     public static Task<bool> ShowYouTubeCookieLoginWindowAsync(Window ownerWindow)
     {
-        var tcs = new TaskCompletionSource<bool>();
-        var loc = LocalizationService.Instance;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ownerWindow.DispatcherQueue.TryEnqueue(() =>
+        {
+            var loc = LocalizationService.Instance;
 
-        var win = new Window { Title = loc.Get("YtCookie_WinTitle") };
+            var win = new Window { Title = loc.Get("YtCookie_WinTitle") };
         var root = new Grid
         {
             Background = new SolidColorBrush(Color.FromArgb(255, 0x1E, 0x1E, 0x1E)),
@@ -1185,8 +1239,7 @@ public static class AppDialogs
         root.Children.Add(bottomBar);
 
         win.Content = root;
-        DarkWindowHelper.AttachDarkChromeAndPreventFlash(win, root);
-        DarkWindowHelper.RestoreBoundsIfValid(win, 1020, 720, null, null, false);
+        DarkWindowHelper.InitializeDarkWindow(win, root, 1020, 720);
 
         var pollTimer = win.DispatcherQueue.CreateTimer();
         pollTimer.Interval = TimeSpan.FromMilliseconds(1500);
@@ -1295,14 +1348,9 @@ public static class AppDialogs
         {
             try
             {
-                Directory.CreateDirectory(AppPaths.YouTubeWebViewProfileDir);
-                var opts = new CoreWebView2EnvironmentOptions
-                {
-                    AdditionalBrowserArguments = $"--proxy-server=\"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}\""
-                };
-                var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, AppPaths.YouTubeWebViewProfileDir, opts);
+                var env = await CreateYouTubeWebViewEnvironmentAsync();
                 await webView.EnsureCoreWebView2Async(env);
-                webView.Source = new Uri("https://www.youtube.com/");
+                webView.CoreWebView2.Navigate("https://www.youtube.com/");
                 statusText.Text = loc.Get("YtCookie_StatusWaitingLogin");
                 pollTimer.Start();
             }
@@ -1313,8 +1361,38 @@ public static class AppDialogs
         };
 
         win.Activate();
+        });
         return tcs.Task;
     }
+
+    private static readonly object YouTubeEnvLock = new();
+    private static Task<CoreWebView2Environment>? _cachedYouTubeWebViewEnvTask;
+
+    internal static Task<CoreWebView2Environment> CreateYouTubeWebViewEnvironmentAsync()
+    {
+        Directory.CreateDirectory(AppPaths.YouTubeWebViewProfileDir);
+        lock (YouTubeEnvLock)
+        {
+            if (_cachedYouTubeWebViewEnvTask is { IsFaulted: false, IsCanceled: false })
+                return _cachedYouTubeWebViewEnvTask;
+
+            var opts = new CoreWebView2EnvironmentOptions
+            {
+                AdditionalBrowserArguments =
+                    $"--proxy-server=\"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}\" --autoplay-policy=no-user-gesture-required --disable-quic"
+            };
+            _cachedYouTubeWebViewEnvTask = CoreWebView2Environment
+                .CreateWithOptionsAsync(null, AppPaths.YouTubeWebViewProfileDir, opts)
+                .AsTask();
+            return _cachedYouTubeWebViewEnvTask;
+        }
+    }
+
+    internal static readonly SemaphoreSlim YouTubeWebViewLock = new(1, 1);
+
+    /// <summary>1 測定セッション中ずっと再利用する YouTube 用不可視 WebView2 セッションを生成する</summary>
+    public static IYouTubeWebViewSession CreateYouTubeWebViewSession(Window ownerWindow)
+        => new YouTubeWebViewSession(ownerWindow);
 
     // §3.6 不可視 WebView2 によるサイレント更新 → 失敗時のみログインウィンドウ表示
     public static async Task<bool> RefreshYouTubeCookiesWithSilentFallbackAsync(Window ownerWindow)
@@ -1332,71 +1410,88 @@ public static class AppDialogs
         if (!Directory.Exists(AppPaths.YouTubeWebViewProfileDir))
             return false;
 
-        var tcs = new TaskCompletionSource<bool>();
-        ownerWindow.DispatcherQueue.TryEnqueue(async () =>
+        await YouTubeWebViewLock.WaitAsync();
+        try
         {
-            Window? hiddenWin = null;
-            try
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ownerWindow.DispatcherQueue.TryEnqueue(async () =>
             {
-                hiddenWin = new Window { Title = "YouTube Cookie Refresh" };
-                var webView = new WebView2();
-                hiddenWin.Content = webView;
-
-                var appWin = DarkWindowHelper.GetAppWindow(hiddenWin);
-                if (appWin is not null)
+                Window? hiddenWin = null;
+                try
                 {
-                    appWin.IsShownInSwitchers = false;
-                    appWin.MoveAndResize(new RectInt32(-32000, -32000, 1, 1));
-                    if (appWin.Presenter is OverlappedPresenter p)
-                        p.IsResizable = false;
-                }
+                    var webView = new WebView2();
+                    hiddenWin = new Window { Title = "YouTube Cookie Refresh", Content = webView };
 
-                var opts = new CoreWebView2EnvironmentOptions
-                {
-                    AdditionalBrowserArguments = $"--proxy-server=\"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}\""
-                };
-                var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, AppPaths.YouTubeWebViewProfileDir, opts);
-                await webView.EnsureCoreWebView2Async(env);
-
-                var navTcs = new TaskCompletionSource<bool>();
-                webView.NavigationCompleted += (_, args) => navTcs.TrySetResult(args.IsSuccess);
-                webView.Source = new Uri("https://www.youtube.com/");
-
-                await Task.WhenAny(navTcs.Task, Task.Delay(15000));
-                await Task.Delay(1200);
-
-                if (webView.CoreWebView2 is not null)
-                {
-                    var list = await webView.CoreWebView2.CookieManager.GetCookiesAsync("https://www.youtube.com");
-                    var raw = new List<(string Domain, string Path, bool Secure, long ExpiresUnix, string Name, string Value)>();
-                    foreach (var c in list)
+                    var appWin = DarkWindowHelper.GetAppWindow(hiddenWin);
+                    if (appWin is not null)
                     {
-                        long exp = c.Expires > 0 ? (long)c.Expires : 0L;
-                        raw.Add((c.Domain, c.Path, c.IsSecure, exp, c.Name, c.Value));
+                        appWin.IsShownInSwitchers = false;
+                        appWin.MoveAndResize(new RectInt32(-32000, -32000, 1, 1));
+                        if (appWin.Presenter is OverlappedPresenter p)
+                            p.IsResizable = false;
                     }
 
-                    bool hasLogin = raw.Any(c =>
-                        !string.IsNullOrEmpty(c.Value)
-                        && c.Name is "LOGIN_INFO" or "SID" or "__Secure-1PSID" or "__Secure-3PSID");
+                    var loadedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    webView.Loaded += (_, _) => loadedTcs.TrySetResult(true);
+                    hiddenWin.Activate();
+                    await Task.WhenAny(loadedTcs.Task, Task.Delay(3000));
 
-                    if (hasLogin && YouTubeSpeedService.SaveNetscapeCookies(raw))
+                    var env = await CreateYouTubeWebViewEnvironmentAsync();
+                    await webView.EnsureCoreWebView2Async(env);
+
+                    var navTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnNavCompleted(object? _, CoreWebView2NavigationCompletedEventArgs args) => navTcs.TrySetResult(args.IsSuccess);
+                    webView.CoreWebView2.NavigationCompleted += OnNavCompleted;
+                    try
                     {
-                        tcs.TrySetResult(true);
-                        return;
+                        webView.CoreWebView2.Navigate("https://www.youtube.com/");
+                        await Task.WhenAny(navTcs.Task, Task.Delay(15000));
                     }
-                }
-                tcs.TrySetResult(false);
-            }
-            catch
-            {
-                tcs.TrySetResult(false);
-            }
-            finally
-            {
-                try { hiddenWin?.Close(); } catch { }
-            }
-        });
+                    finally
+                    {
+                        webView.CoreWebView2.NavigationCompleted -= OnNavCompleted;
+                    }
 
-        return await tcs.Task;
+                    // YouTube 側の Cookie ローテーション応答完了を待機
+                    await Task.Delay(1200);
+
+                    if (webView.CoreWebView2 is not null)
+                    {
+                        var list = await webView.CoreWebView2.CookieManager.GetCookiesAsync("https://www.youtube.com");
+                        var raw = new List<(string Domain, string Path, bool Secure, long ExpiresUnix, string Name, string Value)>();
+                        foreach (var c in list)
+                        {
+                            long exp = c.Expires > 0 ? (long)c.Expires : 0L;
+                            raw.Add((c.Domain, c.Path, c.IsSecure, exp, c.Name, c.Value));
+                        }
+
+                        bool hasLogin = raw.Any(c =>
+                            !string.IsNullOrEmpty(c.Value)
+                            && c.Name is "LOGIN_INFO" or "SID" or "__Secure-1PSID" or "__Secure-3PSID");
+
+                        if (hasLogin && YouTubeSpeedService.SaveNetscapeCookies(raw))
+                        {
+                            tcs.TrySetResult(true);
+                            return;
+                        }
+                    }
+                    tcs.TrySetResult(false);
+                }
+                catch
+                {
+                    tcs.TrySetResult(false);
+                }
+                finally
+                {
+                    try { hiddenWin?.Close(); } catch { }
+                }
+            });
+
+            return await tcs.Task;
+        }
+        finally
+        {
+            YouTubeWebViewLock.Release();
+        }
     }
 }

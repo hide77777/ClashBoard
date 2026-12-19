@@ -35,16 +35,7 @@ public sealed class LocalMihomoService : IDisposable
 
     public LocalMihomoService()
     {
-        var handler = new SocketsHttpHandler
-        {
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        };
-        _apiClient = new HttpClient(handler)
-        {
-            BaseAddress = new Uri(ApiBaseUrl),
-            Timeout = TimeSpan.FromSeconds(5)
-        };
+        _apiClient = MihomoHttpHelper.CreateDirectApiClient(ApiBaseUrl);
     }
 
     public async Task<List<string>> StartAndFetchNodesAsync(
@@ -161,8 +152,7 @@ public sealed class LocalMihomoService : IDisposable
         try
         {
             string url = $"/proxies/{Uri.EscapeDataString(groupName)}";
-            string json = JsonSerializer.Serialize(new ProxySwitchPayload { Name = nodeName }, AppJsonContext.Compact.ProxySwitchPayload);
-            using var content = new StringContent(json, Utf8NoBom, "application/json");
+            using var content = MihomoHttpHelper.CreateProxySwitchContent(nodeName);
             using var resp = await _apiClient.PutAsync(url, content, ct);
             if (!resp.IsSuccessStatusCode) return false;
 
@@ -180,29 +170,33 @@ public sealed class LocalMihomoService : IDisposable
         }
     }
 
-    public static HttpClient CreateProxyHttpClient(double timeoutSeconds, int port = SerialMixedPort)
+    /// <summary>既存プロキシ接続をすべて切断する（WebView2 等の Keep-Alive 接続が前ノードに残るのを防止）</summary>
+    public async Task CloseAllConnectionsAsync(CancellationToken ct = default)
     {
-        var handler = new SocketsHttpHandler
+        if (!IsRunning) return;
+        try
         {
-            Proxy = new WebProxy($"http://127.0.0.1:{port}"),
-            UseProxy = true,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 8,
-            ConnectTimeout = TimeSpan.FromSeconds(3),
-            PooledConnectionLifetime = TimeSpan.Zero,
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
-        };
-
-        var client = new HttpClient(handler)
+            using var resp = await _apiClient.DeleteAsync("/connections", ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Timeout = TimeSpan.FromSeconds(Math.Max(0.5, timeoutSeconds))
-        };
-        client.DefaultRequestHeaders.ConnectionClose = true;
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9");
-        return client;
+            throw;
+        }
+        catch
+        {
+            // 接続リセット失敗は致命的ではないため無視
+        }
     }
+
+    public static HttpClient CreateProxyHttpClient(double timeoutSeconds, int port = SerialMixedPort)
+        => MihomoHttpHelper.CreateProxyClient(
+            port,
+            TimeSpan.FromSeconds(Math.Max(0.5, timeoutSeconds)),
+            disableConnectionPooling: true,
+            enableDecompression: true,
+            addAcceptLanguage: true,
+            ignoreSslErrors: false,
+            maxAutomaticRedirections: 8);
 
     public void Stop()
     {
@@ -228,7 +222,7 @@ public sealed class LocalMihomoService : IDisposable
             _recentLogs.TryDequeue(out _);
     }
 
-    private static void KillSamePathProcesses(string targetExePath)
+    internal static void KillSamePathProcesses(string targetExePath)
     {
         try
         {
@@ -286,15 +280,7 @@ public sealed class LocalMihomoService : IDisposable
         sb.AppendLine($"external-controller: 127.0.0.1:{ApiPort}");
         sb.AppendLine($"secret: \"{secret}\"");
 
-        sb.AppendLine("listeners:");
-        for (int w = 0; w < MaxWorkers; w++)
-        {
-            sb.AppendLine($"  - name: in_{w}");
-            sb.AppendLine("    type: mixed");
-            sb.AppendLine($"    port: {WorkerBasePort + w}");
-            sb.AppendLine("    listen: 127.0.0.1");
-            sb.AppendLine($"    proxy: TEST_GROUP_{w}");
-        }
+        MihomoHttpHelper.AppendWorkerListeners(sb, "in_", WorkerBasePort, MaxWorkers, "TEST_GROUP_");
 
         sb.AppendLine("proxy-providers:");
         sb.AppendLine("  sub:");
@@ -303,16 +289,7 @@ public sealed class LocalMihomoService : IDisposable
         sb.AppendLine("    override:");
         sb.AppendLine($"      ip-version: {ipVer}");
 
-        sb.AppendLine("proxy-groups:");
-        sb.AppendLine("  - name: \"TEST_GROUP\"");
-        sb.AppendLine("    type: select");
-        sb.AppendLine("    use: [sub]");
-        for (int w = 0; w < MaxWorkers; w++)
-        {
-            sb.AppendLine($"  - name: \"TEST_GROUP_{w}\"");
-            sb.AppendLine("    type: select");
-            sb.AppendLine("    use: [sub]");
-        }
+        MihomoHttpHelper.AppendSelectProxyGroups(sb, "TEST_GROUP", "TEST_GROUP_", MaxWorkers, "[sub]", quoteNames: true);
 
         sb.AppendLine("rules:");
         for (int w = 0; w < MaxWorkers; w++)

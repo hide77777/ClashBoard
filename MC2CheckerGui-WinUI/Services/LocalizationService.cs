@@ -172,6 +172,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Menu_TabClose"] = "閉じる",
         ["Menu_TabCloseOthers"] = "他のタブを閉じる",
         ["Menu_TabCloseToRight"] = "右側のタブを閉じる",
+        ["Menu_TabCloseAll"] = "全てのタブを閉じる",
 
         // 7. DataGrid 列見出し・サブ行
         ["Col_NodeName"] = "ノード名",
@@ -679,6 +680,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Menu_TabClose"] = "Close",
         ["Menu_TabCloseOthers"] = "Close Others",
         ["Menu_TabCloseToRight"] = "Close to the Right",
+        ["Menu_TabCloseAll"] = "Close All Tabs",
         ["Col_NodeName"] = "Node",
         ["Col_Status"] = "Status",
         ["Col_Region"] = "Region",
@@ -1168,6 +1170,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Menu_TabClose"] = "关闭",
         ["Menu_TabCloseOthers"] = "关闭其他标签页",
         ["Menu_TabCloseToRight"] = "关闭右侧标签页",
+        ["Menu_TabCloseAll"] = "关闭所有标签页",
         ["Col_NodeName"] = "节点名称",
         ["Col_Status"] = "状态",
         ["Col_Region"] = "地区",

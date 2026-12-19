@@ -37,6 +37,9 @@ public sealed partial class MainWindow : Window
     private ResultTabItem? _draggingResultTab;
     private TrayIconHelper? _trayIcon;
     private bool _isExplicitExit;
+    private long _lastRouterAutoRefreshTick;
+    private bool _isWindowInitialized;
+    private bool _isRefreshingRouterOnFocus;
 
     private enum ActiveSplitter { None, HorizontalTop, TopSubStart, LeftTopNode, TopMiddle, MiddleBottom }
     private ActiveSplitter _draggingSplitter = ActiveSplitter.None;
@@ -82,14 +85,22 @@ public sealed partial class MainWindow : Window
                 LogListView.ScrollIntoView(ViewModel.LogLines[^1]);
         };
 
+        RootGrid.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnRootGridPointerPressed), handledEventsToo: true);
+        FocusManager.GettingFocus += OnGlobalGettingFocus;
+        Activated += OnMainWindowActivated;
+
         RootGrid.Loaded += async (_, _) =>
         {
             await ViewModel.InitializeStartupAsync();
+            _isWindowInitialized = true;
+            _lastRouterAutoRefreshTick = Environment.TickCount64;
             if (ViewModel.Settings.AutoMonitor?.Enabled == true)
                 await AutoMonitorService.StartAsync();
         };
         Closed += async (_, _) =>
         {
+            Activated -= OnMainWindowActivated;
+            FocusManager.GettingFocus -= OnGlobalGettingFocus;
             _trayIcon?.Dispose();
             _trayIcon = null;
             _rulesetDialog?.Close();
@@ -104,60 +115,20 @@ public sealed partial class MainWindow : Window
 
     private void RegisterDialogCallbacks()
     {
-        ViewModel.ShowInfoDialogAsync = async (title, message) =>
-        {
-            if (RootGrid.XamlRoot is null) return;
-            var dlg = new ContentDialog
-            {
-                XamlRoot = RootGrid.XamlRoot,
-                Title = title,
-                Content = message,
-                CloseButtonText = "OK",
-                RequestedTheme = ElementTheme.Dark
-            };
-            await AppDialogs.ShowDialogSerializedAsync(dlg);
-        };
+        ViewModel.ShowInfoDialogAsync = (title, message) =>
+            RootGrid.XamlRoot is not null
+                ? AppDialogs.ShowInfoDialogAsync(RootGrid.XamlRoot, title, message)
+                : Task.CompletedTask;
 
-        ViewModel.ShowConfirmDialogAsync = async (title, message) =>
-        {
-            if (RootGrid.XamlRoot is null) return false;
-            var (yes, no, _) = ViewModel.Loc.GetDialogButtons();
-            var dlg = new ContentDialog
-            {
-                XamlRoot = RootGrid.XamlRoot,
-                Title = title,
-                Content = message,
-                PrimaryButtonText = yes,
-                CloseButtonText = no,
-                DefaultButton = ContentDialogButton.Primary,
-                RequestedTheme = ElementTheme.Dark
-            };
-            var res = await AppDialogs.ShowDialogSerializedAsync(dlg);
-            return res == ContentDialogResult.Primary;
-        };
+        ViewModel.ShowConfirmDialogAsync = (title, message) =>
+            RootGrid.XamlRoot is not null
+                ? AppDialogs.ShowConfirmDialogAsync(RootGrid.XamlRoot, title, message)
+                : Task.FromResult(false);
 
-        ViewModel.ShowTextInputDialogAsync = async (title, prompt) =>
-        {
-            if (RootGrid.XamlRoot is null) return null;
-            var (_, _, cancel) = ViewModel.Loc.GetDialogButtons();
-            var tb = new TextBox { PlaceholderText = prompt };
-            var dlg = new ContentDialog
-            {
-                XamlRoot = RootGrid.XamlRoot,
-                Title = title,
-                Content = new StackPanel
-                {
-                    Spacing = 8,
-                    Children = { new TextBlock { Text = prompt, TextWrapping = TextWrapping.Wrap }, tb }
-                },
-                PrimaryButtonText = "OK",
-                CloseButtonText = cancel,
-                DefaultButton = ContentDialogButton.Primary,
-                RequestedTheme = ElementTheme.Dark
-            };
-            var res = await AppDialogs.ShowDialogSerializedAsync(dlg);
-            return res == ContentDialogResult.Primary ? tb.Text : null;
-        };
+        ViewModel.ShowTextInputDialogAsync = (title, prompt) =>
+            RootGrid.XamlRoot is not null
+                ? AppDialogs.ShowTextInputDialogAsync(RootGrid.XamlRoot, title, prompt)
+                : Task.FromResult<string?>(null);
 
         ViewModel.ShowTelegramSetupDialogAsync = () =>
             RootGrid.XamlRoot is not null
@@ -166,6 +137,9 @@ public sealed partial class MainWindow : Window
 
         ViewModel.ShowYouTubeCookieRefreshDialogAsync = () =>
             AppDialogs.RefreshYouTubeCookiesWithSilentFallbackAsync(this);
+
+        ViewModel.CreateYouTubeWebViewSession = () =>
+            AppDialogs.CreateYouTubeWebViewSession(this);
 
         ViewModel.ShowRouterGroupPickerAsync = async candidates =>
             RootGrid.XamlRoot is not null
@@ -333,15 +307,30 @@ public sealed partial class MainWindow : Window
 
         ViewModel.RefreshLeftVisibleResults();
 
-        ColHdrNode.Text = loc.Get("Col_NodeName");
-        ColHdrStatus.Text = loc.Get("Col_Status");
-        ColHdrRegion.Text = loc.Get("Col_Region");
-        ColHdrAvg.Text = loc.Get("Col_Average");
-        ColHdrPeak.Text = loc.Get("Col_Peak");
-        ColHdrData.Text = loc.Get("Col_Received");
-        ColHdrLat4.Text = $"{loc.Get("Col_Response")}(v4)";
-        ColHdrLat6.Text = $"{loc.Get("Col_Response")}(v6)";
-        ColHdrDetail.Text = loc.Get("Col_Details");
+        UpdateLeftResultColumnHeaders();
+    }
+
+    private void UpdateLeftResultColumnHeaders()
+    {
+        var loc = ViewModel.Loc;
+        string Suffix(string colKey) => ViewModel.LeftSortColumn == colKey
+            ? ViewModel.LeftSortDirection switch
+            {
+                SortDirectionState.Descending => " ▼",
+                SortDirectionState.Ascending => " ▲",
+                _ => ""
+            }
+            : "";
+
+        ColHdrNode.Text = loc.Get("Col_NodeName") + Suffix("Node");
+        ColHdrStatus.Text = loc.Get("Col_Status") + Suffix("Status");
+        ColHdrRegion.Text = loc.Get("Col_Region") + Suffix("RegionCode");
+        ColHdrAvg.Text = loc.Get("Col_Average") + Suffix("AvgSpeed");
+        ColHdrPeak.Text = loc.Get("Col_Peak") + Suffix("PeakSpeed");
+        ColHdrData.Text = loc.Get("Col_Received") + Suffix("TotalMb");
+        ColHdrLat4.Text = $"{loc.Get("Col_Response")}(v4){Suffix("Ipv4LatencyMs")}";
+        ColHdrLat6.Text = $"{loc.Get("Col_Response")}(v6){Suffix("Ipv6LatencyMs")}";
+        ColHdrDetail.Text = loc.Get("Col_Details") + Suffix("Detail");
     }
 
     private void RefreshComboDisplay(ComboBox combo)
@@ -497,6 +486,33 @@ public sealed partial class MainWindow : Window
     private void OnSelectConnectionsTabClick(object sender, RoutedEventArgs e) => SelectTopTab(1);
     private void OnSelectAutoMonitorTabClick(object sender, RoutedEventArgs e) => SelectTopTab(2);
 
+    private async void OnMainWindowActivated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated) return;
+        await TryAutoRefreshRouterGroupsAsync();
+    }
+
+    private async Task TryAutoRefreshRouterGroupsAsync()
+    {
+        if (!_isWindowInitialized || _isRefreshingRouterOnFocus) return;
+        if (ViewModel.IsRunning || ViewModel.IsLoadingRouterGroups) return;
+        if (string.IsNullOrWhiteSpace(ViewModel.RouterApiUrl)) return;
+
+        long now = Environment.TickCount64;
+        if (now - _lastRouterAutoRefreshTick < 3000) return;
+
+        _isRefreshingRouterOnFocus = true;
+        _lastRouterAutoRefreshTick = now;
+        try
+        {
+            await ViewModel.RefreshRouterGroupsAsync();
+        }
+        finally
+        {
+            _isRefreshingRouterOnFocus = false;
+        }
+    }
+
     private void SelectTopTab(int index)
     {
         SpeedTestTabContent.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -504,6 +520,8 @@ public sealed partial class MainWindow : Window
         AutoMonitorTabControl.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
 
         ConnectionsViewModel.SetTabVisible(index == 1);
+        if (index == 0)
+            _ = TryAutoRefreshRouterGroupsAsync();
 
         var activeBg = new SolidColorBrush(Color.FromArgb(255, 0x33, 0x33, 0x37));
         var activeBorder = new SolidColorBrush(Color.FromArgb(255, 0x21, 0x96, 0xF3));
@@ -529,6 +547,45 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnExitAppClick(object sender, RoutedEventArgs e) => ExitApplication();
+
+    private long _lastNonInputPointerPressedTick;
+
+    private void OnGlobalGettingFocus(object? sender, GettingFocusEventArgs e)
+    {
+        if (e.NewFocusedElement is not TextBox) return;
+        if (e.FocusState == FocusState.Keyboard) return;
+
+        // テキストボックス以外のラベル・空白をクリックした直後に ScrollViewer 等が
+        // 先頭の「絞込」TextBox へ自動でフォーカスを移すのを防ぐ
+        if (Environment.TickCount64 - _lastNonInputPointerPressedTick < 250)
+        {
+            e.TryCancel();
+        }
+    }
+
+    private void OnRootGridPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (RootGrid.XamlRoot is null) return;
+        var source = e.OriginalSource as DependencyObject;
+
+        // クリック元が TextBox / ComboBox / PasswordBox / RichEditBox / Button（またはその子要素）であれば通常のフォーカス遷移に任せる
+        for (var d = source; d is not null; d = VisualTreeHelper.GetParent(d))
+        {
+            if (d is TextBox or ComboBox or PasswordBox or RichEditBox or Microsoft.UI.Xaml.Controls.Primitives.ButtonBase)
+            {
+                _lastNonInputPointerPressedTick = 0;
+                return;
+            }
+        }
+
+        _lastNonInputPointerPressedTick = Environment.TickCount64;
+
+        // それ以外の空白・ラベル部分をクリックした場合、現在 TextBox にフォーカスがあれば確実に外す
+        if (FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox)
+        {
+            FocusSink.Focus(FocusState.Programmatic);
+        }
+    }
 
     private void OnDraggableElementLoaded(object sender, RoutedEventArgs e)
     {
@@ -578,6 +635,93 @@ public sealed partial class MainWindow : Window
     {
         if (sender is FrameworkElement { DataContext: SubscriptionProfile profile })
             await ViewModel.ActivateProfileAsync(profile, forceDownload: true);
+    }
+
+    private sealed class ProfileSpinState
+    {
+        public required SubscriptionProfile Profile { get; init; }
+        public required Microsoft.UI.Xaml.Media.Animation.Storyboard Storyboard { get; init; }
+        public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
+    }
+
+    private readonly Dictionary<Button, ProfileSpinState> _profileSpinStates = new();
+
+    private void OnProfileUpdateButtonLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn)
+            AttachProfileSpin(btn, btn.DataContext as SubscriptionProfile);
+    }
+
+    private void OnProfileUpdateButtonUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn)
+            DetachProfileSpin(btn);
+    }
+
+    private void OnProfileUpdateButtonDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is Button btn)
+            AttachProfileSpin(btn, args.NewValue as SubscriptionProfile);
+    }
+
+    private void AttachProfileSpin(Button btn, SubscriptionProfile? profile)
+    {
+        DetachProfileSpin(btn);
+        if (profile is null || btn.Content is not FrameworkElement icon) return;
+        if (icon.RenderTransform is not RotateTransform rotate)
+        {
+            rotate = new RotateTransform();
+            icon.RenderTransform = rotate;
+        }
+        icon.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
+
+        var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        {
+            From = 0,
+            To = 360,
+            Duration = new Duration(TimeSpan.FromMilliseconds(900)),
+            RepeatBehavior = Microsoft.UI.Xaml.Media.Animation.RepeatBehavior.Forever
+        };
+        var storyboard = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, rotate);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "Angle");
+        storyboard.Children.Add(anim);
+
+        void ApplySpin()
+        {
+            if (profile.IsUpdating)
+            {
+                storyboard.Begin();
+            }
+            else
+            {
+                storyboard.Stop();
+                rotate.Angle = 0;
+            }
+        }
+
+        System.ComponentModel.PropertyChangedEventHandler handler = (_, args) =>
+        {
+            if (args.PropertyName == nameof(SubscriptionProfile.IsUpdating))
+                DispatcherQueue.TryEnqueue(ApplySpin);
+        };
+
+        profile.PropertyChanged += handler;
+        _profileSpinStates[btn] = new ProfileSpinState
+        {
+            Profile = profile,
+            Storyboard = storyboard,
+            Handler = handler
+        };
+
+        ApplySpin();
+    }
+
+    private void DetachProfileSpin(Button btn)
+    {
+        if (!_profileSpinStates.Remove(btn, out var state)) return;
+        state.Profile.PropertyChanged -= state.Handler;
+        state.Storyboard.Stop();
     }
 
     private void OnProfileMenuDeleteClick(object sender, RoutedEventArgs e)
@@ -644,11 +788,28 @@ public sealed partial class MainWindow : Window
 
     private void OnResultRowCheckBoxClick(object sender, RoutedEventArgs e)
     {
-        if (sender is CheckBox { DataContext: MeasureResult row })
+        if (sender is not CheckBox { DataContext: MeasureResult row }) return;
+
+        bool target = row.IsSelected;
+        var selectedRows = LeftResultListView.SelectedItems
+            .OfType<MeasureResult>()
+            .Where(r => r.IsPrimaryRow)
+            .ToList();
+
+        if (selectedRows.Count > 1 && selectedRows.Contains(row))
         {
-            ViewModel.SyncNodeSelection(row.Node, row.IsSelected);
-            UpdateLeftResultSelectAllHeaderCheck();
+            foreach (var r in selectedRows)
+            {
+                r.IsSelected = target;
+                ViewModel.SyncNodeSelection(r.Node, target);
+            }
         }
+        else
+        {
+            ViewModel.SyncNodeSelection(row.Node, target);
+        }
+
+        UpdateLeftResultSelectAllHeaderCheck();
     }
 
     private void OnLeftResultSelectAllHeaderClick(object sender, RoutedEventArgs e)
@@ -668,11 +829,64 @@ public sealed partial class MainWindow : Window
                 : null;
     }
 
+    private sealed class RouterComboSubscription
+    {
+        public required RouterProxyGroupItem Group { get; init; }
+        public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
+    }
+
+    private readonly Dictionary<ComboBox, RouterComboSubscription> _routerComboSubscriptions = new();
+
     private void OnRouterGroupComboLoaded(object sender, RoutedEventArgs e)
-        => SyncRouterComboSelection(sender as ComboBox);
+    {
+        if (sender is ComboBox combo)
+        {
+            AttachRouterComboSubscription(combo, combo.DataContext as RouterProxyGroupItem);
+            SyncRouterComboSelection(combo);
+        }
+    }
+
+    private void OnRouterGroupComboUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is ComboBox combo)
+            DetachRouterComboSubscription(combo);
+    }
 
     private void OnRouterGroupComboDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
-        => SyncRouterComboSelection(sender as ComboBox);
+    {
+        if (sender is ComboBox combo)
+        {
+            AttachRouterComboSubscription(combo, args.NewValue as RouterProxyGroupItem);
+            SyncRouterComboSelection(combo);
+        }
+    }
+
+    private void AttachRouterComboSubscription(ComboBox combo, RouterProxyGroupItem? group)
+    {
+        DetachRouterComboSubscription(combo);
+        if (group is null) return;
+
+        System.ComponentModel.PropertyChangedEventHandler handler = (_, args) =>
+        {
+            if (args.PropertyName == nameof(RouterProxyGroupItem.CurrentNode))
+            {
+                DispatcherQueue.TryEnqueue(() => SyncRouterComboSelection(combo));
+            }
+        };
+
+        group.PropertyChanged += handler;
+        _routerComboSubscriptions[combo] = new RouterComboSubscription
+        {
+            Group = group,
+            Handler = handler
+        };
+    }
+
+    private void DetachRouterComboSubscription(ComboBox combo)
+    {
+        if (_routerComboSubscriptions.Remove(combo, out var sub))
+            sub.Group.PropertyChanged -= sub.Handler;
+    }
 
     private void OnRouterGroupComboDropDownOpened(object sender, object e)
     {
@@ -703,20 +917,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static readonly Dictionary<string, Microsoft.UI.Xaml.Media.Imaging.SvgImageSource?> FlagSourceCache = new(StringComparer.OrdinalIgnoreCase);
-
-    private static Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? GetCachedFlagSource(string code)
-    {
-        if (FlagSourceCache.TryGetValue(code, out var cached))
-            return cached;
-
-        string path = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{code}.svg");
-        var src = System.IO.File.Exists(path)
-            ? new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(path))
-            : null;
-        FlagSourceCache[code] = src;
-        return src;
-    }
+    private static readonly SolidColorBrush FlagTextForeground = new(Windows.UI.Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
 
     private void OnFlagTextPanelLoaded(object sender, RoutedEventArgs e)
     {
@@ -731,67 +932,7 @@ public sealed partial class MainWindow : Window
     }
 
     private static void PopulateFlagTextPanel(StackPanel panel, string? text)
-    {
-        panel.Children.Clear();
-        if (string.IsNullOrEmpty(text)) return;
-
-        var fg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
-        var runes = text.EnumerateRunes().ToArray();
-        var sb = new System.Text.StringBuilder();
-
-        void FlushText()
-        {
-            if (sb.Length == 0) return;
-            panel.Children.Add(new TextBlock
-            {
-                Text = sb.ToString(),
-                Foreground = fg,
-                FontSize = 12,
-                IsColorFontEnabled = true,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            sb.Clear();
-        }
-
-        for (int i = 0; i < runes.Length; i++)
-        {
-            int v = runes[i].Value;
-            if (v is >= 0x1F1E6 and <= 0x1F1FF
-                && i + 1 < runes.Length
-                && runes[i + 1].Value is >= 0x1F1E6 and <= 0x1F1FF)
-            {
-                char c1 = (char)('a' + (v - 0x1F1E6));
-                char c2 = (char)('a' + (runes[i + 1].Value - 0x1F1E6));
-                string code = $"{c1}{c2}";
-                var flagSrc = GetCachedFlagSource(code);
-                if (flagSrc is not null)
-                {
-                    FlushText();
-                    panel.Children.Add(new Image
-                    {
-                        Source = flagSrc,
-                        Width = 16,
-                        Height = 11,
-                        Stretch = Stretch.Uniform,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(0, 0, 4, 0)
-                    });
-                    i++;
-                    continue;
-                }
-            }
-
-            if (v == 0x267B && (i + 1 >= runes.Length || runes[i + 1].Value != 0xFE0F))
-            {
-                sb.Append("\u267B\uFE0F");
-                continue;
-            }
-
-            sb.Append(runes[i].ToString());
-        }
-
-        FlushText();
-    }
+        => FlagIconHelper.PopulateTextWithFlags(panel, text, FlagTextForeground, flagWidth: 16, flagHeight: 11, flagRightMargin: 4);
 
     private void SyncRouterComboSelection(ComboBox? combo)
     {
@@ -1242,10 +1383,60 @@ public sealed partial class MainWindow : Window
     private void OnLeftResultColumnHeaderTapped(object sender, TappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string colKey })
+        {
             ViewModel.CycleResultSort(0, colKey);
+            UpdateLeftResultColumnHeaders();
+        }
     }
 
-    // 結果タブ操作（クリック・中クリック・右クリックメニュー・D&D移動）
+    // 結果タブ操作（クリック・中クリック・右クリックメニュー・D&D移動・◁▷スクロール）
+    private const double ResultTabScrollStep = 180.0;
+
+    private static void UpdateTabScrollButtons(ScrollViewer sv, Panel buttonPanel, Button btnLeft, Button btnRight)
+    {
+        bool overflow = sv.ScrollableWidth > 1.0;
+        buttonPanel.Visibility = overflow ? Visibility.Visible : Visibility.Collapsed;
+        if (overflow)
+        {
+            btnLeft.IsEnabled = sv.HorizontalOffset > 0.5;
+            btnRight.IsEnabled = sv.HorizontalOffset < sv.ScrollableWidth - 0.5;
+        }
+    }
+
+    private void OnLeftTabsScrollViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+        => UpdateTabScrollButtons(LeftTabsScrollViewer, PanelLeftTabScrollButtons, BtnLeftTabsScrollLeft, BtnLeftTabsScrollRight);
+
+    private void OnLeftTabsScrollSizeChanged(object sender, SizeChangedEventArgs e)
+        => DispatcherQueue.TryEnqueue(() => UpdateTabScrollButtons(LeftTabsScrollViewer, PanelLeftTabScrollButtons, BtnLeftTabsScrollLeft, BtnLeftTabsScrollRight));
+
+    private void OnRightTabsScrollViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+        => UpdateTabScrollButtons(RightTabsScrollViewer, PanelRightTabScrollButtons, BtnRightTabsScrollLeft, BtnRightTabsScrollRight);
+
+    private void OnRightTabsScrollSizeChanged(object sender, SizeChangedEventArgs e)
+        => DispatcherQueue.TryEnqueue(() => UpdateTabScrollButtons(RightTabsScrollViewer, PanelRightTabScrollButtons, BtnRightTabsScrollLeft, BtnRightTabsScrollRight));
+
+    private void OnLeftTabsScrollLeftClick(object sender, RoutedEventArgs e)
+        => LeftTabsScrollViewer.ChangeView(Math.Max(0, LeftTabsScrollViewer.HorizontalOffset - ResultTabScrollStep), null, null);
+
+    private void OnLeftTabsScrollRightClick(object sender, RoutedEventArgs e)
+        => LeftTabsScrollViewer.ChangeView(Math.Min(LeftTabsScrollViewer.ScrollableWidth, LeftTabsScrollViewer.HorizontalOffset + ResultTabScrollStep), null, null);
+
+    private void OnRightTabsScrollLeftClick(object sender, RoutedEventArgs e)
+        => RightTabsScrollViewer.ChangeView(Math.Max(0, RightTabsScrollViewer.HorizontalOffset - ResultTabScrollStep), null, null);
+
+    private void OnRightTabsScrollRightClick(object sender, RoutedEventArgs e)
+        => RightTabsScrollViewer.ChangeView(Math.Min(RightTabsScrollViewer.ScrollableWidth, RightTabsScrollViewer.HorizontalOffset + ResultTabScrollStep), null, null);
+
+    private void OnResultTabsPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not ScrollViewer sv || sv.ScrollableWidth <= 1.0) return;
+        int delta = e.GetCurrentPoint(sv).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        double target = Math.Clamp(sv.HorizontalOffset - (delta > 0 ? ResultTabScrollStep : -ResultTabScrollStep), 0, sv.ScrollableWidth);
+        sv.ChangeView(target, null, null);
+        e.Handled = true;
+    }
+
     private void OnLeftResultTabTapped(object sender, TappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: ResultTabItem tab })
@@ -1293,6 +1484,10 @@ public sealed partial class MainWindow : Window
                     item.Text = loc.Get("Menu_TabCloseToRight");
                     item.IsEnabled = idx >= 0 && idx < list.Count - 1;
                     break;
+                case "CLOSE_ALL":
+                    item.Text = loc.Get("Menu_TabCloseAll");
+                    item.IsEnabled = list.Any(t => !t.IsRunning);
+                    break;
                 case "MOVE_PANE":
                     item.Text = loc.Get("Btn_Split") + " ⇄";
                     break;
@@ -1317,6 +1512,9 @@ public sealed partial class MainWindow : Window
                 int idx = list.IndexOf(tab);
                 if (idx >= 0 && idx < list.Count - 1)
                     await ViewModel.CloseMultipleResultTabsAsync(list.Skip(idx + 1).ToList(), tab);
+                break;
+            case "CLOSE_ALL":
+                await ViewModel.CloseMultipleResultTabsAsync(list.ToList(), tab);
                 break;
             case "MOVE_PANE":
                 ViewModel.MoveTabToOtherPane(tab);
@@ -1702,6 +1900,137 @@ public sealed partial class MainWindow : Window
     }
 
     private async void OnClearLogClick(object sender, RoutedEventArgs e) => await ViewModel.ClearLogsWithConfirmAsync();
+
+    private static readonly SolidColorBrush LogDefaultBrush = new(Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
+    private static readonly SolidColorBrush LogTimestampBrush = new(Color.FromArgb(255, 0x85, 0x85, 0x85));
+    private static readonly SolidColorBrush LogDeadGrayBrush = new(Color.FromArgb(255, 0x8E, 0x8E, 0x93));
+    private static readonly SolidColorBrush LogCompleteGreenBrush = new(Color.FromArgb(255, 0x4E, 0xC9, 0xB0));
+    private static readonly SolidColorBrush LogErrorRedBrush = new(Color.FromArgb(255, 0xF4, 0x47, 0x47));
+    private static readonly SolidColorBrush LogWarnYellowBrush = new(Color.FromArgb(255, 0xFF, 0xD5, 0x4F));
+    private static readonly SolidColorBrush LogInfoBlueBrush = new(Color.FromArgb(255, 0x4F, 0xC3, 0xF7));
+
+    private static readonly (string Keyword, SolidColorBrush Brush, bool Bold)[] LogHighlightRules =
+    [
+        // 赤: エラー・取得失敗
+        ("取得失敗", LogErrorRedBrush, true),
+        ("エラー", LogErrorRedBrush, true),
+        ("Error", LogErrorRedBrush, true),
+        ("error", LogErrorRedBrush, true),
+        ("错误", LogErrorRedBrush, true),
+        ("获取失败", LogErrorRedBrush, true),
+
+        // 緑: 成功・測定完了
+        ("取得成功", LogCompleteGreenBrush, true),
+        ("获取成功", LogCompleteGreenBrush, true),
+        ("完了", LogCompleteGreenBrush, true),
+        ("completed", LogCompleteGreenBrush, true),
+        ("Completed", LogCompleteGreenBrush, true),
+        ("完成", LogCompleteGreenBrush, true),
+
+        // 灰: DEAD
+        ("DEAD", LogDeadGrayBrush, true),
+
+        // 水色: 開始・切替・タグ
+        ("測定開始", LogInfoBlueBrush, true),
+        ("グループ切替", LogInfoBlueBrush, false),
+        ("[事前解析]", LogInfoBlueBrush, false),
+        ("[Cookie]", LogInfoBlueBrush, false),
+
+        // 黄: 警告・関連語
+        ("警告", LogWarnYellowBrush, true),
+        ("Warning", LogWarnYellowBrush, true),
+        ("warning", LogWarnYellowBrush, true),
+        ("WARN", LogWarnYellowBrush, true),
+        ("注意", LogWarnYellowBrush, true),
+        ("Bot判定", LogWarnYellowBrush, false),
+        ("データ不足", LogWarnYellowBrush, false),
+        ("タイムアウト", LogWarnYellowBrush, false),
+        ("Timeout", LogWarnYellowBrush, false),
+        ("timeout", LogWarnYellowBrush, false),
+        ("キャンセル", LogWarnYellowBrush, false),
+        ("中止", LogWarnYellowBrush, false),
+        ("失敗", LogWarnYellowBrush, false),
+        ("失败", LogWarnYellowBrush, false),
+    ];
+
+    private void OnLogLineTextBlockLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBlock tb)
+            PopulateLogTextBlock(tb, (tb.DataContext as LogLineItem)?.Text);
+    }
+
+    private void OnLogLineTextBlockDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is TextBlock tb)
+            PopulateLogTextBlock(tb, (args.NewValue as LogLineItem)?.Text);
+    }
+
+    private static void PopulateLogTextBlock(TextBlock tb, string? text)
+    {
+        tb.Inlines.Clear();
+        if (string.IsNullOrEmpty(text)) return;
+
+        int pos = 0;
+
+        // 先頭のタイムスタンプ [HH:mm:ss] を控えめなグレーにする
+        if (text.Length >= 10 && text[0] == '[' && text[3] == ':' && text[6] == ':' && text[9] == ']')
+        {
+            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+            {
+                Text = text[..10],
+                Foreground = LogTimestampBrush
+            });
+            pos = 10;
+        }
+
+        while (pos < text.Length)
+        {
+            int bestIdx = -1;
+            int bestLen = 0;
+            SolidColorBrush? bestBrush = null;
+            bool bestBold = false;
+
+            foreach (var (kw, brush, bold) in LogHighlightRules)
+            {
+                int idx = text.IndexOf(kw, pos, StringComparison.Ordinal);
+                if (idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && kw.Length > bestLen)))
+                {
+                    bestIdx = idx;
+                    bestLen = kw.Length;
+                    bestBrush = brush;
+                    bestBold = bold;
+                }
+            }
+
+            if (bestIdx < 0)
+            {
+                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+                {
+                    Text = text[pos..],
+                    Foreground = LogDefaultBrush
+                });
+                break;
+            }
+
+            if (bestIdx > pos)
+            {
+                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+                {
+                    Text = text[pos..bestIdx],
+                    Foreground = LogDefaultBrush
+                });
+            }
+
+            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
+            {
+                Text = text.Substring(bestIdx, bestLen),
+                Foreground = bestBrush!,
+                FontWeight = bestBold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal
+            });
+
+            pos = bestIdx + bestLen;
+        }
+    }
 
     // スプリッタ操作
     private void OnHorizontalSplitterPressed(object sender, PointerRoutedEventArgs e)

@@ -86,6 +86,13 @@ public static partial class DarkWindowHelper
         });
     }
 
+    /// <summary>独立ウィンドウにダークタイトルバーと初期サイズをまとめて適用する</summary>
+    public static void InitializeDarkWindow(Window window, FrameworkElement rootContent, double width, double height)
+    {
+        AttachDarkChromeAndPreventFlash(window, rootContent);
+        RestoreBoundsIfValid(window, width, height, null, null, false);
+    }
+
     public static AppWindow? GetAppWindow(Window window)
     {
         IntPtr hwnd = WindowNative.GetWindowHandle(window);

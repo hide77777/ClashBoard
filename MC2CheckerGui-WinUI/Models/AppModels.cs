@@ -211,11 +211,17 @@ public sealed class SubscriptionProfile : ObservableObject
 
     public void RefreshRelativeTime() => OnPropertyChanged(nameof(LastUpdatedText));
 
-    private static string FormatRelativeTime(DateTime? dt)
+    internal static string FormatRelativeTime(DateTime? dt)
     {
         if (!dt.HasValue) return "";
+        return FormatRelativeTime((DateTimeOffset)dt.Value);
+    }
+
+    internal static string FormatRelativeTime(DateTimeOffset? dto)
+    {
+        if (!dto.HasValue) return "";
         var loc = LocalizationService.Instance;
-        var diff = DateTime.Now - dt.Value;
+        var diff = DateTimeOffset.Now - dto.Value.ToLocalTime();
         if (diff.TotalSeconds < 60) return loc.Get("Time_JustNow");
         if (diff.TotalMinutes < 60) return loc.Format("Time_MinutesAgoFmt", (int)diff.TotalMinutes);
         if (diff.TotalHours < 24) return loc.Format("Time_HoursAgoFmt", (int)diff.TotalHours);
@@ -393,6 +399,8 @@ public sealed class MeasureResult : ObservableObject
     [JsonIgnore] public bool IsSelected { get => _isSelected; set => SetProperty(ref _isSelected, value); }
 
     [JsonIgnore] public bool IsPrimaryRow => SubOrder == 0;
+    [JsonIgnore] public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => IsPrimaryRow ? MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Node) : null;
+    [JsonIgnore] public Microsoft.UI.Xaml.Visibility FlagVisibility => FlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     [JsonIgnore] public string IndexText => SubOrder == 0 ? Index.ToString(CultureInfo.InvariantCulture) : "";
     [JsonIgnore] public double TrafficMultiplier => TrafficMultiplierOverride ?? RegionMatcher.GetTrafficMultiplier(Node);
     [JsonIgnore] public double? BilledTotalMb => TotalMb.HasValue ? TotalMb.Value * TrafficMultiplier : null;
@@ -693,6 +701,8 @@ public sealed class NodeItem : ObservableObject
 
     public Brush CardBackgroundBrush => IsSelected ? SelectedCardBg : NormalCardBg;
     public Brush CardBorderBrush => IsSelected ? SelectedCardBorder : NormalCardBorder;
+    public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Name);
+    public Microsoft.UI.Xaml.Visibility FlagVisibility => FlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
 
     public NodeItem(int index, string name, bool isSelected = true)
     {
