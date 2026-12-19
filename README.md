@@ -1,6 +1,6 @@
 # MC2CheckerGui-WinUI
 
-[English](#key-features) | [简体中文](#简体中文-simplified-chinese)
+[English](https://github.com/hide77777/mc2checkergui-winui) | [简体中文](https://github.com/hide77777/mc2checkergui-winui/tree/zh)
 
 A portable Windows desktop utility built with **WinUI 3** for benchmarking Clash/Mihomo proxy subscriptions, monitoring real-time router connections, managing router proxy groups & rulesets, and running automated node failover via **Mihomo (External Controller API)**.
 
