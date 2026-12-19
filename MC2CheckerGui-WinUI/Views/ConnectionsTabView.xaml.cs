@@ -353,7 +353,11 @@ public sealed partial class ConnectionsTabView : UserControl
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold
             };
-            hdrBtn.Click += (_, _) => _vm.CycleColumnSort(key);
+            hdrBtn.Click += (_, _) =>
+            {
+                _vm.CycleColumnSort(key);
+                UpdateHeaderSortIndicators();
+            };
             hdrBtn.RightTapped += (_, e) =>
             {
                 e.Handled = true;
@@ -372,6 +376,30 @@ public sealed partial class ConnectionsTabView : UserControl
                 && lvi.ContentTemplateRoot is Grid rowGrid)
             {
                 ApplyRowLayout(rowGrid);
+            }
+        }
+    }
+
+    private void UpdateHeaderSortIndicators()
+    {
+        if (_vm is null) return;
+        var loc = LocalizationService.Instance;
+        foreach (var child in HeaderGrid.Children)
+        {
+            if (child is Button btn && btn.Tag is string key)
+            {
+                var def = ConnectionsViewModel.AllColumnDefs.First(d => d.Key == key);
+                string title = loc.Get(def.LocKey);
+                if (_vm.SortColumnKey == key)
+                {
+                    title += _vm.SortOrder switch
+                    {
+                        ConnSortOrder.Descending => " ▼",
+                        ConnSortOrder.Ascending => " ▲",
+                        _ => ""
+                    };
+                }
+                btn.Content = title;
             }
         }
     }
