@@ -1,0 +1,132 @@
+﻿using System;
+using System.Runtime.InteropServices;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Windows.Graphics;
+using Windows.UI;
+using WinRT.Interop;
+
+namespace MC2CheckerGui.Helpers;
+
+public static partial class DarkWindowHelper
+{
+    private const int DWMWA_CLOAK = 13;
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int DWMWA_CAPTION_COLOR = 35;
+
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmFlush();
+
+    [LibraryImport("user32.dll")]
+    private static partial int GetSystemMetrics(int nIndex);
+
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+
+    public static void AttachDarkChromeAndPreventFlash(Window window, FrameworkElement rootContent)
+    {
+        IntPtr hwnd = WindowNative.GetWindowHandle(window);
+        if (hwnd == IntPtr.Zero) return;
+
+        // 1. タイトルバーのダーク化と背景色 (#1E1E1E) 設定
+        int darkMode = 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
+
+        int captionColor = 0x001E1E1E; // COLORREF (BGR): #1E1E1E
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColor, sizeof(int));
+
+        // 2. 初回描画完了までウィンドウをクローク（非表示化）して白フラッシュを防止
+        int cloak = 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref cloak, sizeof(int));
+
+        var appWindow = GetAppWindow(hwnd);
+        if (appWindow is not null && AppWindowTitleBar.IsCustomizationSupported())
+        {
+            var tb = appWindow.TitleBar;
+            tb.BackgroundColor = Color.FromArgb(255, 0x1E, 0x1E, 0x1E);
+            tb.ForegroundColor = Color.FromArgb(255, 0xE6, 0xE6, 0xE6);
+            tb.InactiveBackgroundColor = Color.FromArgb(255, 0x1E, 0x1E, 0x1E);
+            tb.InactiveForegroundColor = Color.FromArgb(255, 0x8A, 0x8A, 0x8A);
+            tb.ButtonBackgroundColor = Color.FromArgb(255, 0x1E, 0x1E, 0x1E);
+            tb.ButtonForegroundColor = Color.FromArgb(255, 0xE6, 0xE6, 0xE6);
+            tb.ButtonHoverBackgroundColor = Color.FromArgb(255, 0x3E, 0x3E, 0x42);
+            tb.ButtonHoverForegroundColor = Colors.White;
+            tb.ButtonPressedBackgroundColor = Color.FromArgb(255, 0x0E, 0x63, 0x9C);
+            tb.ButtonInactiveBackgroundColor = Color.FromArgb(255, 0x1E, 0x1E, 0x1E);
+            tb.ButtonInactiveForegroundColor = Color.FromArgb(255, 0x8A, 0x8A, 0x8A);
+        }
+
+        void UncloakOnce()
+        {
+            DwmFlush();
+            int uncloak = 0;
+            DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref uncloak, sizeof(int));
+        }
+
+        bool uncloaked = false;
+        rootContent.Loaded += (_, _) =>
+        {
+            if (uncloaked) return;
+            uncloaked = true;
+            window.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UncloakOnce);
+        };
+
+        // 最小化起動等で Loaded が遅延した場合の保険
+        window.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (uncloaked) return;
+            uncloaked = true;
+            UncloakOnce();
+        });
+    }
+
+    public static AppWindow? GetAppWindow(Window window)
+    {
+        IntPtr hwnd = WindowNative.GetWindowHandle(window);
+        return GetAppWindow(hwnd);
+    }
+
+    public static AppWindow? GetAppWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        var winId = Win32Interop.GetWindowIdFromWindow(hwnd);
+        return AppWindow.GetFromWindowId(winId);
+    }
+
+    public static void RestoreBoundsIfValid(Window window, double width, double height, double? left, double? top, bool isMaximized)
+    {
+        var appWin = GetAppWindow(window);
+        if (appWin is null) return;
+
+        int targetW = width >= 960 ? (int)Math.Round(width) : 1180;
+        int targetH = height >= 600 ? (int)Math.Round(height) : 830;
+        appWin.Resize(new SizeInt32(targetW, targetH));
+
+        if (left.HasValue && top.HasValue)
+        {
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+            int x = (int)Math.Round(left.Value);
+            int y = (int)Math.Round(top.Value);
+
+            if (x >= vx - 100 && x <= vx + vw - 100 && y >= vy - 50 && y <= vy + vh - 50)
+            {
+                appWin.Move(new PointInt32(x, y));
+            }
+        }
+
+        if (isMaximized && appWin.Presenter is OverlappedPresenter presenter)
+        {
+            presenter.Maximize();
+        }
+    }
+}

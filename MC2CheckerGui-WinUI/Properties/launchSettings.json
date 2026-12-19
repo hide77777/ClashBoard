@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "MC2CheckerGui-WinUI (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "MC2CheckerGui-WinUI (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}
