@@ -109,7 +109,7 @@ public static class StorageService
     private static void MigrateLegacyHistory(AppSettings settings)
     {
         if (settings.Profiles is { Count: > 0 } || settings.SubUrlHistory is not { Count: > 0 }) return;
-        settings.Profiles = new List<SubscriptionProfile>();
+        settings.Profiles = [];
         int idx = 1;
         foreach (var url in settings.SubUrlHistory)
         {

@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -19,13 +21,26 @@ public enum ConnSortOrder { None, Ascending, Descending }
 
 public sealed record ConnectionColumnDef(string Key, string LocKey, double DefaultWidth, bool HasEmoji);
 
+public sealed class BulkObservableCollection<T> : ObservableCollection<T>
+{
+    public void ReplaceAll(IReadOnlyList<T> newItems)
+    {
+        CheckReentrancy();
+        Items.Clear();
+        for (int i = 0; i < newItems.Count; i++)
+            Items.Add(newItems[i]);
+        OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+        OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+    }
+}
+
 public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 {
-    public const int MaxClosedConnections = 500;
     public const long ScrollSuppressMs = 600;
     public const long ListRebuildThrottleMs = 400;
 
-    public static readonly IReadOnlyList<ConnectionColumnDef> AllColumnDefs =
+    public static readonly IReadOnlyList<ConnectionColumnDef> AllColumnDefs = (ConnectionColumnDef[])
     [
         new("Host",       "Conn_Col_Host",       250, false),
         new("Close",      "Conn_Col_Close",       50, false),
@@ -53,11 +68,11 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     private readonly MainViewModel _mainVm;
     private readonly RouterApiService _routerApi = new();
     private readonly DispatcherQueueTimer _pollTimer;
-    private readonly object _masterLock = new();
+    private readonly Lock _masterLock = new();
 
-    private readonly List<ConnectionItem> _masterConnections = new();
-    private readonly Dictionary<string, ConnectionItem> _masterMap = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _selectedSourceIps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<ConnectionItem> _masterConnections = [];
+    private readonly Dictionary<string, ConnectionItem> _masterMap = [with(StringComparer.Ordinal)];
+    private readonly HashSet<string> _selectedSourceIps = [with(StringComparer.OrdinalIgnoreCase)];
 
     private CancellationTokenSource? _searchDebounceCts;
     private Regex? _compiledSearchRegex;
@@ -68,9 +83,9 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     private bool _needsUiSyncOnVisible;
     private bool _hasPendingListRebuild;
 
-    public ObservableCollection<ConnectionItem> DisplayedConnections { get; } = new();
-    public List<string> ActiveColumnKeys { get; private set; } = new();
-    public Dictionary<string, double> ColumnWidths { get; } = new(StringComparer.Ordinal);
+    public BulkObservableCollection<ConnectionItem> DisplayedConnections { get; } = [];
+    public List<string> ActiveColumnKeys { get; private set; } = [];
+    public Dictionary<string, double> ColumnWidths { get; } = [with(StringComparer.Ordinal)];
 
     /// <summary>ビューポート内の可視アイテム集合を取得するデリゲート（UI 通知最小化用）</summary>
     public Func<IReadOnlySet<ConnectionItem>?>? GetVisibleItemsProvider { get; set; }
@@ -78,30 +93,33 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     /// <summary>リスト一括置換時にスクロール・選択状態を復元するためのコールバック</summary>
     public Action<Action>? ReplaceListPreservingView { get; set; }
 
+    /// <summary>リスト差分更新時にスクロール位置のみを維持するためのコールバック</summary>
+    public Action<Action>? PreserveScrollView { get; set; }
+
     public bool IsTabVisible { get; private set; }
     public bool IsPointerPressed { get; set; }
     public bool IsContextMenuOpen { get; set; }
 
-    [ObservableProperty] private ConnStateFilter _stateFilter = ConnStateFilter.Active;
-    [ObservableProperty] private string _searchText = "";
-    [ObservableProperty] private bool _isCollecting = true;
-    [ObservableProperty] private int _updateIntervalMs = 1000;
-    [ObservableProperty] private string _sortColumnKey = "";
-    [ObservableProperty] private ConnSortOrder _sortOrder = ConnSortOrder.None;
+    [ObservableProperty] public partial ConnStateFilter StateFilter { get; set; } = ConnStateFilter.Active;
+    [ObservableProperty] public partial string SearchText { get; set; } = "";
+    [ObservableProperty] public partial bool IsCollecting { get; set; } = true;
+    [ObservableProperty] public partial int UpdateIntervalMs { get; set; } = 1000;
+    [ObservableProperty] public partial string SortColumnKey { get; set; } = "";
+    [ObservableProperty] public partial ConnSortOrder SortOrder { get; set; } = ConnSortOrder.None;
 
-    [ObservableProperty] private string _activeCountLabel = "";
-    [ObservableProperty] private string _closedCountLabel = "";
-    [ObservableProperty] private string _allCountLabel = "";
-    [ObservableProperty] private string _ipFilterButtonLabel = "";
-    [ObservableProperty] private string _collectButtonLabel = "";
-    [ObservableProperty] private string _summaryText = "";
-    [ObservableProperty] private bool _hasSummaryStats;
-    [ObservableProperty] private string _summaryConnCountText = "";
-    [ObservableProperty] private string _summaryDlSpeedText = "0 B/s";
-    [ObservableProperty] private string _summaryUlSpeedText = "0 B/s";
-    [ObservableProperty] private string _summaryDlTotalText = "0 B";
-    [ObservableProperty] private string _summaryUlTotalText = "0 B";
-    [ObservableProperty] private string _summaryMemoryText = "0 B";
+    [ObservableProperty] public partial string ActiveCountLabel { get; set; } = "";
+    [ObservableProperty] public partial string ClosedCountLabel { get; set; } = "";
+    [ObservableProperty] public partial string AllCountLabel { get; set; } = "";
+    [ObservableProperty] public partial string IpFilterButtonLabel { get; set; } = "";
+    [ObservableProperty] public partial string CollectButtonLabel { get; set; } = "";
+    [ObservableProperty] public partial string SummaryText { get; set; } = "";
+    [ObservableProperty] public partial bool HasSummaryStats { get; set; }
+    [ObservableProperty] public partial string SummaryConnCountText { get; set; } = "";
+    [ObservableProperty] public partial string SummaryDlSpeedText { get; set; } = "0 B/s";
+    [ObservableProperty] public partial string SummaryUlSpeedText { get; set; } = "0 B/s";
+    [ObservableProperty] public partial string SummaryDlTotalText { get; set; } = "0 B";
+    [ObservableProperty] public partial string SummaryUlTotalText { get; set; } = "0 B";
+    [ObservableProperty] public partial string SummaryMemoryText { get; set; } = "0 B";
 
     public event EventHandler? ColumnsLayoutChanged;
 
@@ -115,8 +133,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         foreach (var def in AllColumnDefs)
             ColumnWidths[def.Key] = def.DefaultWidth;
 
-        _isCollecting = _mainVm.Settings.ConnectionCollectEnabled;
-        _updateIntervalMs = _mainVm.Settings.ConnectionUpdateIntervalMs is 100 or 200 or 500 or 1000
+        IsCollecting = _mainVm.Settings.ConnectionCollectEnabled;
+        UpdateIntervalMs = _mainVm.Settings.ConnectionUpdateIntervalMs is 100 or 200 or 500 or 1000
             ? _mainVm.Settings.ConnectionUpdateIntervalMs
             : 1000;
 
@@ -124,9 +142,9 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         RefreshLocalization();
 
         _pollTimer = _dispatcher.CreateTimer();
-        _pollTimer.Interval = TimeSpan.FromMilliseconds(_updateIntervalMs);
+        _pollTimer.Interval = TimeSpan.FromMilliseconds(UpdateIntervalMs);
         _pollTimer.Tick += async (_, _) => await PollOnceAsync(force: false);
-        if (_isCollecting)
+        if (IsCollecting)
             _pollTimer.Start();
     }
 
@@ -159,19 +177,19 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         if (saved is { Count: > 0 })
         {
             var filtered = saved.Where(k => validKeys.Contains(k)).Distinct(StringComparer.Ordinal).ToList();
-            ActiveColumnKeys = filtered.Count > 0 ? filtered : AppSettings.DefaultConnectionColumns.ToList();
+            ActiveColumnKeys = filtered.Count > 0 ? filtered : [.. AppSettings.DefaultConnectionColumns];
         }
         else
         {
-            ActiveColumnKeys = AppSettings.DefaultConnectionColumns.ToList();
+            ActiveColumnKeys = [.. AppSettings.DefaultConnectionColumns];
         }
         ColumnsLayoutChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void SaveVisibleColumns(List<string> newKeys)
     {
-        ActiveColumnKeys = newKeys.Count > 0 ? newKeys.ToList() : AppSettings.DefaultConnectionColumns.ToList();
-        _mainVm.Settings.ConnectionVisibleColumns = ActiveColumnKeys.ToList();
+        ActiveColumnKeys = newKeys.Count > 0 ? [.. newKeys] : [.. AppSettings.DefaultConnectionColumns];
+        _mainVm.Settings.ConnectionVisibleColumns = [.. ActiveColumnKeys];
         _mainVm.SaveCurrentSettings();
         ColumnsLayoutChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -278,12 +296,11 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         List<string> allIps;
         lock (_masterLock)
         {
-            allIps = _masterConnections
+            allIps = [.. _masterConnections
                 .Where(c => c.IsActive)
                 .Select(c => c.SourceIpOnly)
                 .Where(ip => !string.IsNullOrEmpty(ip))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+                .Distinct(StringComparer.OrdinalIgnoreCase)];
         }
 
         allIps.Sort((a, b) =>
@@ -480,32 +497,16 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
                         }
                     }
 
-                    // クローズ履歴上限 500 件を維持（古いものを削除）
-                    int closedCount = 0;
-                    for (int i = 0; i < _masterConnections.Count; i++)
-                    {
-                        if (!_masterConnections[i].IsActive) closedCount++;
-                    }
-                    if (closedCount > MaxClosedConnections)
-                    {
-                        int toRemove = closedCount - MaxClosedConnections;
-                        for (int i = _masterConnections.Count - 1; i >= 0 && toRemove > 0; i--)
-                        {
-                            var item = _masterConnections[i];
-                            if (!item.IsActive)
-                            {
-                                _masterConnections.RemoveAt(i);
-                                _masterMap.Remove(item.Id);
-                                toRemove--;
-                            }
-                        }
-                    }
+                    // クローズ済み履歴はクリアされるまで保持する（無制限）
 
                     for (int i = 0; i < _masterConnections.Count; i++)
                     {
-                        if (_masterConnections[i].IsActive) activeCount++;
+                        var item = _masterConnections[i];
+                        if (selectedIps is not null && !selectedIps.Contains(item.SourceIpOnly))
+                            continue;
+                        totalCount++;
+                        if (item.IsActive) activeCount++;
                     }
-                    totalCount = _masterConnections.Count;
 
                     filteredSorted = FilterAndSortCore(_masterConnections, stateFilter, selectedIps, searchText, regex, sortCol, sortOrd);
                 }
@@ -588,11 +589,20 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     private void UpdateFilterBadges()
     {
         var loc = LocalizationService.Instance;
-        int active, total;
+        var selectedIps = _selectedSourceIps.Count > 0
+            ? _selectedSourceIps.ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+        int active = 0;
+        int total = 0;
         lock (_masterLock)
         {
-            active = _masterConnections.Count(c => c.IsActive);
-            total = _masterConnections.Count;
+            foreach (var c in _masterConnections)
+            {
+                if (selectedIps is not null && !selectedIps.Contains(c.SourceIpOnly))
+                    continue;
+                total++;
+                if (c.IsActive) active++;
+            }
         }
         ActiveCountLabel = loc.Format("Conn_FilterActiveFmt", active);
         ClosedCountLabel = loc.Format("Conn_FilterClosedFmt", total - active);
@@ -622,65 +632,87 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 
     private void ApplyDisplayedListDiff(List<ConnectionItem> nextList, bool fullReset)
     {
+        // 完全一致ならコレクション通知を一切発火しない
+        if (DisplayedConnections.Count == nextList.Count)
+        {
+            bool identical = true;
+            for (int i = 0; i < nextList.Count; i++)
+            {
+                if (!ReferenceEquals(DisplayedConnections[i], nextList[i]))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) return;
+        }
+
         if (fullReset || Math.Abs(DisplayedConnections.Count - nextList.Count) > 25)
         {
             ReplaceListAll(nextList);
             return;
         }
 
-        // O(N) 差分同期（Move 多発時は一括置換へフォールバック）
-        var nextSet = nextList.ToHashSet();
-        for (int i = DisplayedConnections.Count - 1; i >= 0; i--)
+        // O(N) 差分同期（Move 多発時は 1 回の Reset にまとめる方が圧倒的に高速）
+        bool fallbackToReplace = false;
+        void ApplyDiff()
         {
-            if (!nextSet.Contains(DisplayedConnections[i]))
-                DisplayedConnections.RemoveAt(i);
-        }
-
-        var indexMap = new Dictionary<ConnectionItem, int>(DisplayedConnections.Count);
-        for (int i = 0; i < DisplayedConnections.Count; i++)
-            indexMap[DisplayedConnections[i]] = i;
-
-        int moveCount = 0;
-        for (int i = 0; i < nextList.Count; i++)
-        {
-            var desired = nextList[i];
-            if (i >= DisplayedConnections.Count)
+            var nextSet = nextList.ToHashSet();
+            for (int i = DisplayedConnections.Count - 1; i >= 0; i--)
             {
-                DisplayedConnections.Add(desired);
-                indexMap[desired] = i;
+                if (!nextSet.Contains(DisplayedConnections[i]))
+                    DisplayedConnections.RemoveAt(i);
             }
-            else if (!ReferenceEquals(DisplayedConnections[i], desired))
+
+            var indexMap = new Dictionary<ConnectionItem, int>(DisplayedConnections.Count);
+            for (int i = 0; i < DisplayedConnections.Count; i++)
+                indexMap[DisplayedConnections[i]] = i;
+
+            int moveCount = 0;
+            for (int i = 0; i < nextList.Count; i++)
             {
-                if (indexMap.TryGetValue(desired, out int existingIdx) && existingIdx > i)
+                var desired = nextList[i];
+                if (i >= DisplayedConnections.Count)
                 {
-                    moveCount++;
-                    if (moveCount > 25)
+                    DisplayedConnections.Add(desired);
+                    indexMap[desired] = i;
+                }
+                else if (!ReferenceEquals(DisplayedConnections[i], desired))
+                {
+                    if (indexMap.TryGetValue(desired, out int existingIdx) && existingIdx > i)
                     {
-                        ReplaceListAll(nextList);
-                        return;
+                        moveCount++;
+                        if (moveCount > 20)
+                        {
+                            fallbackToReplace = true;
+                            return;
+                        }
+                        DisplayedConnections.Move(existingIdx, i);
+                        for (int k = i; k <= existingIdx; k++)
+                            indexMap[DisplayedConnections[k]] = k;
                     }
-                    DisplayedConnections.Move(existingIdx, i);
-                    for (int k = i; k <= existingIdx; k++)
-                        indexMap[DisplayedConnections[k]] = k;
-                }
-                else
-                {
-                    DisplayedConnections.Insert(i, desired);
-                    for (int k = i; k < DisplayedConnections.Count; k++)
-                        indexMap[DisplayedConnections[k]] = k;
+                    else
+                    {
+                        DisplayedConnections.Insert(i, desired);
+                        for (int k = i; k < DisplayedConnections.Count; k++)
+                            indexMap[DisplayedConnections[k]] = k;
+                    }
                 }
             }
         }
+
+        if (PreserveScrollView is not null)
+            PreserveScrollView(ApplyDiff);
+        else
+            ApplyDiff();
+
+        if (fallbackToReplace)
+            ReplaceListAll(nextList);
     }
 
     private void ReplaceListAll(List<ConnectionItem> nextList)
     {
-        void DoReplace()
-        {
-            DisplayedConnections.Clear();
-            foreach (var item in nextList)
-                DisplayedConnections.Add(item);
-        }
+        void DoReplace() => DisplayedConnections.ReplaceAll(nextList);
 
         if (ReplaceListPreservingView is not null)
             ReplaceListPreservingView(DoReplace);
@@ -719,7 +751,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
                 query = query.Where(c => c.SearchTarget.Contains(searchText, StringComparison.OrdinalIgnoreCase));
         }
 
-        return ApplySort(query, sortCol, sortOrd).ToList();
+        return [.. ApplySort(query, sortCol, sortOrd)];
     }
 
     private static IEnumerable<ConnectionItem> ApplySort(IEnumerable<ConnectionItem> source, string sortCol, ConnSortOrder sortOrd)

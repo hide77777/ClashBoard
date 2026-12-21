@@ -75,7 +75,7 @@
                 <!-- 5. 右端操作ボタン群 -->
                 <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <TextBlock x:Name="LblConnUpdateInterval" Text="更新間隔:" VerticalAlignment="Center" FontSize="12" Foreground="#B8B8BE" />
-                    <ComboBox x:Name="CmbConnUpdateInterval" SelectionChanged="OnUpdateIntervalChanged" Height="28" Width="88" FontSize="12">
+                    <ComboBox x:Name="CmbConnUpdateInterval" SelectionChanged="OnUpdateIntervalChanged" Height="28" Width="104" FontSize="12">
                         <ComboBoxItem Content="100ms" Tag="100" />
                         <ComboBoxItem Content="200ms" Tag="200" />
                         <ComboBoxItem Content="500ms" Tag="500" />
@@ -115,6 +115,7 @@
                     <ListView x:Name="ConnectionsListView" Grid.Row="1"
                               ItemsSource="{Binding DisplayedConnections}"
                               SelectionMode="Extended"
+                              ItemContainerTransitions="{x:Null}"
                               ContainerContentChanging="OnContainerContentChanging"
                               KeyDown="OnListViewKeyDown"
                               PointerReleased="OnListPointerReleased"
@@ -127,7 +128,7 @@
                         </ListView.Resources>
                         <ListView.ItemsPanel>
                             <ItemsPanelTemplate>
-                                <ItemsStackPanel />
+                                <ItemsStackPanel ItemsUpdatingScrollMode="KeepScrollOffset" CacheLength="0.5" />
                             </ItemsPanelTemplate>
                         </ListView.ItemsPanel>
                         <ListView.ItemContainerStyle>

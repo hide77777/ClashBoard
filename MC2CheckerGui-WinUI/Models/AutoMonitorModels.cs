@@ -14,7 +14,7 @@ public enum TagFilterMode
 
 public sealed class FailoverCondition
 {
-    public List<string> Regions { get; set; } = new();
+    public List<string> Regions { get; set; } = [];
     public TagFilterMode MultiplierTag { get; set; } = TagFilterMode.Exclude;
     public TagFilterMode Ipv6Tag { get; set; } = TagFilterMode.Any;
     public string IncludeKeywords { get; set; } = "";
@@ -22,7 +22,7 @@ public sealed class FailoverCondition
 
     public FailoverCondition Clone() => new()
     {
-        Regions = new List<string>(Regions),
+        Regions = [.. Regions],
         MultiplierTag = MultiplierTag,
         Ipv6Tag = Ipv6Tag,
         IncludeKeywords = IncludeKeywords,
@@ -35,7 +35,7 @@ public sealed class MonitorGroupRule
     public string GroupName { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public bool UseCustomConditions { get; set; }
-    public List<FailoverCondition> CustomConditions { get; set; } = new();
+    public List<FailoverCondition> CustomConditions { get; set; } = [];
 }
 
 public sealed class AutoMonitorConfig
@@ -67,7 +67,7 @@ public sealed class AutoMonitorConfig
     public bool FallbackToBestAliveOnAllSlow { get; set; } = true;
 
     public List<FailoverCondition> DefaultConditions { get; set; } = CreateDefaultConditions();
-    public List<MonitorGroupRule> GroupRules { get; set; } = new();
+    public List<MonitorGroupRule> GroupRules { get; set; } = [];
 
     public static List<FailoverCondition> CreateDefaultConditions() =>
     [
@@ -113,21 +113,21 @@ public sealed class AutoMonitorConfig
         DefaultConditions ??= CreateDefaultConditions();
         if (DefaultConditions.Count == 0)
             DefaultConditions = CreateDefaultConditions();
-        GroupRules ??= new();
+        GroupRules ??= [];
     }
 }
 
 public sealed partial class AutoMonitorGroupStatus : ObservableObject
 {
-    [ObservableProperty] private bool _enabled = true;
-    [ObservableProperty] private string _groupName = "";
-    [ObservableProperty] private string _currentNode = "-";
-    [ObservableProperty] private string _healthState = "UNKNOWN";
-    [ObservableProperty] private string _liveDlSpeedText = "-";
-    [ObservableProperty] private double? _lastPingMs;
-    [ObservableProperty] private double? _lastSpeedMbs;
-    [ObservableProperty] private string _standbyNodesSummary = "-";
-    [ObservableProperty] private DateTime? _lastCheckedAt;
+    [ObservableProperty] public partial bool Enabled { get; set; } = true;
+    [ObservableProperty] public partial string GroupName { get; set; } = "";
+    [ObservableProperty] public partial string CurrentNode { get; set; } = "-";
+    [ObservableProperty] public partial string HealthState { get; set; } = "UNKNOWN";
+    [ObservableProperty] public partial string LiveDlSpeedText { get; set; } = "-";
+    [ObservableProperty] public partial double? LastPingMs { get; set; }
+    [ObservableProperty] public partial double? LastSpeedMbs { get; set; }
+    [ObservableProperty] public partial string StandbyNodesSummary { get; set; } = "-";
+    [ObservableProperty] public partial DateTime? LastCheckedAt { get; set; }
 
     public string LastPingText => LastPingMs.HasValue ? $"{LastPingMs.Value:F0} ms" : "-";
     public string LastSpeedText => LastSpeedMbs.HasValue ? $"{LastSpeedMbs.Value:F2} MB/s" : "-";
@@ -217,7 +217,7 @@ public sealed class CachedGroupSnapshot
     public string HealthState { get; set; } = "UNKNOWN";
     public double? LastPingMs { get; set; }
     public double? LastSpeedMbs { get; set; }
-    public List<string> StandbyNodes { get; set; } = new();
+    public List<string> StandbyNodes { get; set; } = [];
     public DateTime? LastCheckedAt { get; set; }
 }
 
@@ -236,12 +236,12 @@ public sealed class AutoMonitorSnapshot
     public int TodayUpgradeCount { get; set; }
     public bool IsYouTubeCnDepleted { get; set; }
 
-    public List<CachedGroupSnapshot> Groups { get; set; } = new();
-    public Dictionary<string, NodeEvaluationRecord> NodeEvaluations { get; set; } = new(StringComparer.Ordinal);
-    public Dictionary<string, DateTime> CooldownUntilUtc { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    public Dictionary<string, DateTime> BlacklistUntilUtc { get; set; } = new(StringComparer.Ordinal);
-    public List<AutoMonitorEventEntry> Events { get; set; } = new();
-    public List<string> Logs { get; set; } = new();
-    public Dictionary<string, NodeCapabilityRecord> NodeCapabilities { get; set; } = new(StringComparer.Ordinal);
+    public List<CachedGroupSnapshot> Groups { get; set; } = [];
+    public Dictionary<string, NodeEvaluationRecord> NodeEvaluations { get; set; } = [with(StringComparer.Ordinal)];
+    public Dictionary<string, DateTime> CooldownUntilUtc { get; set; } = [with(StringComparer.OrdinalIgnoreCase)];
+    public Dictionary<string, DateTime> BlacklistUntilUtc { get; set; } = [with(StringComparer.Ordinal)];
+    public List<AutoMonitorEventEntry> Events { get; set; } = [];
+    public List<string> Logs { get; set; } = [];
+    public Dictionary<string, NodeCapabilityRecord> NodeCapabilities { get; set; } = [with(StringComparer.Ordinal)];
 }
 

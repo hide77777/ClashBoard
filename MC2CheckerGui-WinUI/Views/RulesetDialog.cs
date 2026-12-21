@@ -19,7 +19,10 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
 using Windows.UI;
+using Windows.UI.Core;
 
 namespace MC2CheckerGui_WinUI.Views;
 
@@ -32,9 +35,9 @@ public sealed class RulesetDialog
     private readonly Func<string?> _getRouterSecret;
     private readonly Func<string?> _getMihomoPath;
 
-    private readonly List<RouterRuleEntryViewModel> _allRules = new();
-    private readonly ObservableCollection<RouterRuleEntryViewModel> _visibleRules = new();
-    private readonly Dictionary<string, List<string>> _mrsCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<RouterRuleEntryViewModel> _allRules = [];
+    private readonly ObservableCollection<RouterRuleEntryViewModel> _visibleRules = [];
+    private readonly Dictionary<string, List<string>> _mrsCache = [with(StringComparer.OrdinalIgnoreCase)];
 
     private string _filterCategory = "ALL"; // ALL / RULESET / RULE
     private string _searchQuery = "";
@@ -59,7 +62,8 @@ public sealed class RulesetDialog
         RouterSshService sshService,
         Func<string> getRouterUrl,
         Func<string?> getRouterSecret,
-        Func<string?> getMihomoPath)
+        Func<string?> getMihomoPath,
+        Window? ownerWindow = null)
     {
         _routerApi = routerApi;
         _sshService = sshService;
@@ -295,7 +299,7 @@ public sealed class RulesetDialog
         root.Children.Add(bottomBar);
 
         _window.Content = root;
-        DarkWindowHelper.InitializeDarkWindow(_window, root, 980, 760);
+        DarkWindowHelper.InitializeDarkWindow(_window, root, 980, 760, ownerWindow);
 
         root.Loaded += async (_, _) => await LoadRulesAsync();
     }
@@ -812,6 +816,85 @@ public sealed class RulesetDialog
                 BorderThickness = new Thickness(1)
             };
 
+            string? rightClickedItem = null;
+
+            List<string> GetOrderedSelectedEntries()
+            {
+                var selectedSet = new HashSet<string>(listBox.SelectedItems.OfType<string>(), StringComparer.Ordinal);
+                if (selectedSet.Count == 0)
+                    return [];
+
+                // クリック順ではなく一覧の表示順でコピーする
+                var ordered = new List<string>(selectedSet.Count);
+                foreach (var item in entry.FilteredEntries)
+                {
+                    if (selectedSet.Contains(item))
+                        ordered.Add(item);
+                }
+                return ordered;
+            }
+
+            void CopyEntriesToClipboard(IReadOnlyList<string> items)
+            {
+                if (items.Count == 0) return;
+                var dp = new DataPackage();
+                dp.SetText(string.Join(Environment.NewLine, items));
+                Clipboard.SetContent(dp);
+                _statusText.Text = $"{items.Count:N0} 件をコピーしました";
+            }
+
+            listBox.KeyDown += (_, e) =>
+            {
+                if (e.Key != VirtualKey.C) return;
+                bool ctrl = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+                             & CoreVirtualKeyStates.Down) != 0;
+                if (!ctrl) return;
+
+                var selected = GetOrderedSelectedEntries();
+                if (selected.Count > 0)
+                {
+                    CopyEntriesToClipboard(selected);
+                    e.Handled = true;
+                }
+            };
+
+            listBox.RightTapped += (_, e) =>
+            {
+                rightClickedItem = (e.OriginalSource as FrameworkElement)?.DataContext as string;
+                if (rightClickedItem is not null && !listBox.SelectedItems.Contains(rightClickedItem))
+                {
+                    listBox.SelectedItems.Clear();
+                    listBox.SelectedItems.Add(rightClickedItem);
+                }
+            };
+
+            var copyItem = new MenuFlyoutItem { Text = $"{loc.Get("Menu_Copy")} (Ctrl+C)" };
+            copyItem.Click += (_, _) =>
+            {
+                var selected = GetOrderedSelectedEntries();
+                if (selected.Count > 0)
+                {
+                    CopyEntriesToClipboard(selected);
+                }
+                else if (rightClickedItem is not null)
+                {
+                    CopyEntriesToClipboard((string[])[rightClickedItem]);
+                }
+            };
+
+            var copyAllItem = new MenuFlyoutItem { Text = loc.Get("Menu_CopyAll") };
+            copyAllItem.Click += (_, _) => CopyEntriesToClipboard(entry.FilteredEntries);
+
+            var menuFlyout = new MenuFlyout();
+            menuFlyout.Items.Add(copyItem);
+            menuFlyout.Items.Add(copyAllItem);
+            menuFlyout.Opening += (_, _) =>
+            {
+                copyItem.IsEnabled = listBox.SelectedItems.Count > 0 || rightClickedItem is not null;
+                copyAllItem.IsEnabled = entry.FilteredEntries.Count > 0;
+            };
+            listBox.ContextFlyout = menuFlyout;
+
             filterBox.TextChanged += (_, _) =>
             {
                 entry.EntryFilterText = filterBox.Text;
@@ -948,12 +1031,38 @@ public sealed class RulesetDialog
         if (entry.Provider is null) return;
         try
         {
+            string url = _getRouterUrl();
+            string? secret = _getRouterSecret();
+            string providerName = entry.Provider.Name;
+
             _statusText.Text = $"[{entry.Payload}] を更新中...";
-            bool ok = await _routerApi.ReloadRuleProviderAsync(_getRouterUrl(), _getRouterSecret(), entry.Provider.Name);
+            bool ok = await _routerApi.ReloadRuleProviderAsync(url, secret, providerName);
             _mrsCache.Remove(entry.Payload);
             entry.RawFileContent = "";
-            _statusText.Text = ok ? $"[{entry.Payload}] を更新しました" : $"[{entry.Payload}] の更新に失敗しました";
-            if (ok) await LoadRulesAsync();
+
+            if (!ok)
+            {
+                _statusText.Text = $"[{entry.Payload}] の更新に失敗しました";
+                return;
+            }
+
+            // 全件再読み込み(_visibleRules.Clear)を行うとスクロール位置が先頭に戻るため、
+            // 該当プロバイダのメタ情報のみを取得してその場で更新する。
+            var updatedProvider = await _routerApi.FetchRuleProviderAsync(url, secret, providerName);
+            if (updatedProvider is not null)
+            {
+                entry.Provider = updatedProvider;
+                entry.RuleCount = updatedProvider.RuleCount;
+                entry.IsBinaryMrs = IsMrsFormat(entry);
+            }
+
+            if (entry.IsExpanded)
+            {
+                await LoadExpandedContentAsync(entry);
+            }
+
+            RefreshItemContainer(entry);
+            _statusText.Text = $"[{entry.Payload}] を更新しました";
         }
         catch (Exception ex)
         {
@@ -971,6 +1080,14 @@ public sealed class RulesetDialog
             return;
         }
 
+        await LoadExpandedContentAsync(entry);
+        RefreshItemContainer(entry);
+    }
+
+    private async Task LoadExpandedContentAsync(RouterRuleEntryViewModel entry)
+    {
+        if (entry.Provider is null) return;
+
         var loc = LocalizationService.Instance;
         string host = RouterSshService.ExtractHostFromRouterUrl(_getRouterUrl());
 
@@ -982,7 +1099,6 @@ public sealed class RulesetDialog
                 if (string.IsNullOrEmpty(resolved))
                 {
                     entry.StatusNote = $"{loc.Get("Ruleset_ErrPathNotFound")} (path='{entry.Provider.Path}', name='{entry.Provider.Name}')";
-                    RefreshItemContainer(entry);
                     return;
                 }
                 entry.ResolvedRemotePath = resolved;
@@ -1006,7 +1122,6 @@ public sealed class RulesetDialog
                     if (string.IsNullOrWhiteSpace(mihomoPath) || !File.Exists(mihomoPath))
                     {
                         entry.StatusNote = loc.Get("Ruleset_ErrMihomoNotFound");
-                        RefreshItemContainer(entry);
                         return;
                     }
 
@@ -1029,8 +1144,6 @@ public sealed class RulesetDialog
         {
             entry.StatusNote = ex.Message;
         }
-
-        RefreshItemContainer(entry);
     }
 
     private async Task OpenMrsAsTempTextAsync(RouterRuleEntryViewModel entry)

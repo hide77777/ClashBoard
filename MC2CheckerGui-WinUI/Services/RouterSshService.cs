@@ -14,7 +14,7 @@ public sealed class RouterSshService : IDisposable
 {
     public const string DefaultSshUser = "hide";
     public const string DefaultSshPassword = "admin@1234";
-    public const string DefaultRemoteYamlPath = "/koolshare/merlinclash/yaml_bak/MMU_Airports.yaml";
+    public const string DefaultRemoteYamlPath = "/koolshare/mc3/yaml_bak/Airports.yaml";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private FileSystemWatcher? _watcher;
@@ -124,7 +124,13 @@ public sealed class RouterSshService : IDisposable
             PROV_PATH='{{escapedPath}}'
             BASE_NAME='{{escapedName}}'
             PROV_NAME='{{escapedProvName}}'
-            BASE_DIRS="/koolshare/merlinclash /koolshare/merlinclash2 /tmp/etc/merlinclash"
+            BASE_DIRS="/koolshare/mc3 /koolshare/merlinclash /koolshare/merlinclash2 /tmp/etc/merlinclash"
+
+            # ç¨¼åƒä¸­ã® clash / mihomo ãƒ—ãƒ­ã‚»ã‚¹ã‹ã‚‰ -d / -f ã®ãƒ‘ã‚¹ã‚’è‡ªå‹•æ¤œå‡º
+            PROC_LINE=$(ps w 2>/dev/null | awk '/[b]in\/(clash|mihomo)/ { print; exit }')
+            PROC_DIR=$(printf '%s\n' "$PROC_LINE" | sed -n 's/.*-d[ \t]\+\([^ \t]\+\).*/\1/p' | sed 's:/*$::')
+            PROC_YAML=$(printf '%s\n' "$PROC_LINE" | sed -n 's/.*-f[ \t]\+\([^ \t]\+\).*/\1/p')
+            [ -n "$PROC_DIR" ] && [ -d "$PROC_DIR" ] && BASE_DIRS="$PROC_DIR $BASE_DIRS"
 
             check_candidate() {
               p="$1"
@@ -137,19 +143,22 @@ public sealed class RouterSshService : IDisposable
               return 1
             }
 
-            # 1. API ‚©‚ç path ‚ª“n‚³‚ê‚Ä‚¢‚ê‚ÎÅ—Dæ‚ÅŠm”F
+            # 1. API ã‹ã‚‰ path ãŒæ¸¡ã•ã‚Œã¦ã„ã‚Œã°æœ€å„ªå…ˆã§ç¢ºèª
             check_candidate "$PROV_PATH"
 
-            # 2. ‰Ò“­’†‚Ì YAML Ý’è‚Ì rule-providers ƒZƒNƒVƒ‡ƒ“‚©‚ç path / url ‚ð’Šo‚µ‚Ä‰ðŒˆ
+            # 2. ç¨¼åƒä¸­ã® YAML è¨­å®šã® rule-providers ã‚»ã‚¯ã‚·ãƒ§ãƒ³ã‹ã‚‰ path / url ã‚’æŠ½å‡ºã—ã¦è§£æ±º
             if [ -n "$PROV_NAME" ]; then
               YAML_CANDIDATES=""
-              for f in /koolshare/merlinclash/yaml_use/*.yaml /koolshare/merlinclash/yaml_use/*.yml \
+              [ -n "$PROC_YAML" ] && [ -f "$PROC_YAML" ] && YAML_CANDIDATES="$PROC_YAML"
+              for f in /koolshare/mc3/yaml_use/*.yaml /koolshare/mc3/yaml_use/*.yml \
+                       /koolshare/mc3/config.yaml \
+                       /koolshare/merlinclash/yaml_use/*.yaml /koolshare/merlinclash/yaml_use/*.yml \
                        /koolshare/merlinclash/config.yaml \
                        /koolshare/merlinclash2/yaml_use/*.yaml /koolshare/merlinclash2/yaml_use/*.yml \
                        /koolshare/merlinclash2/config.yaml \
                        /tmp/etc/merlinclash/config.yaml \
                        /koolshare/merlinclash/yaml_bak/MMU_Airports.yaml; do
-                [ -f "$f" ] && YAML_CANDIDATES="$YAML_CANDIDATES $f"
+                [ -f "$f" ] && [ "$f" != "$PROC_YAML" ] && YAML_CANDIDATES="$YAML_CANDIDATES $f"
               done
 
               for yf in $YAML_CANDIDATES; do
@@ -242,7 +251,7 @@ public sealed class RouterSshService : IDisposable
               done
             fi
 
-            # 3. ˆê”Ê“I‚È Ruleset / ruleset ”z‰º‚Ì’¼Úƒ`ƒFƒbƒN
+            # 3. ä¸€èˆ¬çš„ãª Ruleset / ruleset é…ä¸‹ã®ç›´æŽ¥ãƒã‚§ãƒƒã‚¯
             for d in $BASE_DIRS; do
               [ -d "$d" ] || continue
               for sub in Ruleset ruleset rules; do
@@ -253,7 +262,7 @@ public sealed class RouterSshService : IDisposable
               done
             done
 
-            # 4. ƒTƒuƒfƒBƒŒƒNƒgƒŠ‘S‘Ì‚©‚ç‘å•¶Žš¬•¶Žš–³Ž‹EŠg’£Žq•t‚«‚àŠÜ‚ß‚ÄŒŸõ
+            # 4. ã‚µãƒ–ãƒ‡ã‚£ãƒ¬ã‚¯ãƒˆãƒªå…¨ä½“ã‹ã‚‰å¤§æ–‡å­—å°æ–‡å­—ç„¡è¦–ãƒ»æ‹¡å¼µå­ä»˜ãã‚‚å«ã‚ã¦æ¤œç´¢
             for d in $BASE_DIRS; do
               [ -d "$d" ] || continue
               found=$(find "$d" -maxdepth 4 -type f 2>/dev/null | awk -v bn="$BASE_NAME" -v pn="$PROV_NAME" '
@@ -303,10 +312,11 @@ public sealed class RouterSshService : IDisposable
 
     public async Task WriteRemoteTextFileAsync(string host, string remotePath, string content, CancellationToken ct = default)
     {
-        string b64 = Convert.ToBase64String(Utf8NoBom.GetBytes(content));
         string escaped = EscapeShellSingleQuote(remotePath);
-        string script = $"printf '%s' '{b64}' | base64 -d > '{escaped}'";
-        var (exitCode, _, stderr) = await RunSshScriptAsync(host, script, ct);
+        string tmpEscaped = EscapeShellSingleQuote($"{remotePath}.mc2tmp");
+        string remoteCmd = $"cat > '{tmpEscaped}' && mv -f '{tmpEscaped}' '{escaped}'";
+        byte[] payload = Utf8NoBom.GetBytes(content);
+        var (exitCode, _, stderr) = await RunSshWithStdinAsync(host, remoteCmd, payload, ct);
         if (exitCode != 0)
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? $"SSH write failed ({exitCode})" : stderr.Trim());
     }
@@ -324,16 +334,18 @@ public sealed class RouterSshService : IDisposable
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? $"SSH restart failed ({exitCode})" : stderr.Trim());
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunSshScriptAsync(string host, string shellScript, CancellationToken ct)
+    private static Task<(int ExitCode, string Stdout, string Stderr)> RunSshScriptAsync(string host, string shellScript, CancellationToken ct)
+    {
+        string normalizedScript = shellScript.Replace("\r\n", "\n").Replace("\r", "\n") + "\n";
+        return RunSshWithStdinAsync(host, "sh -s", Utf8NoBom.GetBytes(normalizedScript), ct);
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunSshWithStdinAsync(string host, string remoteCmd, byte[] stdinBytes, CancellationToken ct)
     {
         string tempAskPass = Path.Combine(Path.GetTempPath(), $"mc2_askpass_{Guid.NewGuid():N}.cmd");
         try
         {
             await File.WriteAllTextAsync(tempAskPass, $"@echo off\r\necho {DefaultSshPassword}\r\n", Encoding.ASCII, ct);
-
-            string normalizedScript = shellScript.Replace("\r\n", "\n").Replace("\r", "\n");
-            string scriptB64 = Convert.ToBase64String(Utf8NoBom.GetBytes(normalizedScript));
-            string remoteCmd = $"sh -c \"echo '{scriptB64}' | base64 -d | sh\"";
 
             var psi = new ProcessStartInfo
             {
@@ -341,6 +353,7 @@ public sealed class RouterSshService : IDisposable
                 Arguments = $"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 {DefaultSshUser}@{host} \"{remoteCmd.Replace("\"", "\\\"")}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
@@ -353,6 +366,11 @@ public sealed class RouterSshService : IDisposable
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start ssh.exe");
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
             var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+
+            await proc.StandardInput.BaseStream.WriteAsync(stdinBytes, ct);
+            await proc.StandardInput.BaseStream.FlushAsync(ct);
+            proc.StandardInput.Close();
+
             await proc.WaitForExitAsync(ct);
             return (proc.ExitCode, await stdoutTask, await stderrTask);
         }

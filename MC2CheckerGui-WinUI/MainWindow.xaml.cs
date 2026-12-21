@@ -370,9 +370,7 @@ public sealed partial class MainWindow : Window
             onSystemShutdown: () => _isExplicitExit = true);
 
         var appWin = DarkWindowHelper.GetAppWindow(this);
-        if (appWin is not null)
-        {
-            appWin.Closing += (_, args) =>
+        appWin?.Closing += (_, args) =>
             {
                 if (!_isExplicitExit)
                 {
@@ -380,7 +378,6 @@ public sealed partial class MainWindow : Window
                     HideToTray();
                 }
             };
-        }
     }
 
     private void HideToTray()
@@ -644,7 +641,7 @@ public sealed partial class MainWindow : Window
         public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
     }
 
-    private readonly Dictionary<Button, ProfileSpinState> _profileSpinStates = new();
+    private readonly Dictionary<Button, ProfileSpinState> _profileSpinStates = [];
 
     private void OnProfileUpdateButtonLoaded(object sender, RoutedEventArgs e)
     {
@@ -700,11 +697,11 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        System.ComponentModel.PropertyChangedEventHandler handler = (_, args) =>
+        void handler(object? _, System.ComponentModel.PropertyChangedEventArgs args)
         {
             if (args.PropertyName == nameof(SubscriptionProfile.IsUpdating))
                 DispatcherQueue.TryEnqueue(ApplySpin);
-        };
+        }
 
         profile.PropertyChanged += handler;
         _profileSpinStates[btn] = new ProfileSpinState
@@ -835,7 +832,7 @@ public sealed partial class MainWindow : Window
         public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
     }
 
-    private readonly Dictionary<ComboBox, RouterComboSubscription> _routerComboSubscriptions = new();
+    private readonly Dictionary<ComboBox, RouterComboSubscription> _routerComboSubscriptions = [];
 
     private void OnRouterGroupComboLoaded(object sender, RoutedEventArgs e)
     {
@@ -866,13 +863,13 @@ public sealed partial class MainWindow : Window
         DetachRouterComboSubscription(combo);
         if (group is null) return;
 
-        System.ComponentModel.PropertyChangedEventHandler handler = (_, args) =>
+        void handler(object? _, System.ComponentModel.PropertyChangedEventArgs args)
         {
             if (args.PropertyName == nameof(RouterProxyGroupItem.CurrentNode))
             {
                 DispatcherQueue.TryEnqueue(() => SyncRouterComboSelection(combo));
             }
-        };
+        }
 
         group.PropertyChanged += handler;
         _routerComboSubscriptions[combo] = new RouterComboSubscription
@@ -1057,7 +1054,8 @@ public sealed partial class MainWindow : Window
             _sshService,
             () => ViewModel.RouterApiUrl,
             () => ViewModel.RouterSecret,
-            () => ViewModel.Settings.MihomoPath);
+            () => ViewModel.Settings.MihomoPath,
+            ownerWindow: this);
         _rulesetDialog.Show();
     }
 
@@ -1196,7 +1194,11 @@ public sealed partial class MainWindow : Window
             {
                 ElementCompositionPreview.SetIsTranslationEnabled(item, true);
                 var v = ElementCompositionPreview.GetElementVisual(item);
+                v.StopAnimation("Translation");
+                v.StopAnimation("Translation.Y");
+                v.StopAnimation("Scale");
                 v.Properties.InsertVector3("Translation", Vector3.Zero);
+                v.Scale = Vector3.One;
                 Canvas.SetZIndex(item, i == _rgDragStartIndex ? 100 : 0);
             }
         }
@@ -1255,10 +1257,29 @@ public sealed partial class MainWindow : Window
             FinishRouterGroupDrag(null);
     }
 
+    private void ResetAllRouterGroupVisuals()
+    {
+        int count = ViewModel.RouterGroups.Count;
+        for (int i = 0; i < count; i++)
+        {
+            if (RouterGroupsListView.ContainerFromIndex(i) is ListViewItem item)
+            {
+                var v = ElementCompositionPreview.GetElementVisual(item);
+                v.StopAnimation("Translation");
+                v.StopAnimation("Translation.Y");
+                v.StopAnimation("Scale");
+                v.Properties.InsertVector3("Translation", Vector3.Zero);
+                v.Scale = Vector3.One;
+                Canvas.SetZIndex(item, 0);
+            }
+        }
+    }
+
     private void FinishRouterGroupDrag(Pointer? pointer)
     {
         var card = _rgDragCard;
         var container = _rgDragContainer;
+        var draggedGroup = card?.DataContext as RouterProxyGroupItem;
         int startIdx = _rgDragStartIndex;
         int targetIdx = _rgDragTargetIndex;
         bool wasDragging = _rgIsDragging;
@@ -1303,25 +1324,19 @@ public sealed partial class MainWindow : Window
                 card.Background = RgCardNormalBg;
                 card.BorderBrush = RgCardNormalBorder;
 
-                int count = ViewModel.RouterGroups.Count;
-                for (int i = 0; i < count; i++)
-                {
-                    if (RouterGroupsListView.ContainerFromIndex(i) is ListViewItem item)
-                    {
-                        var v = ElementCompositionPreview.GetElementVisual(item);
-                        v.StopAnimation("Translation.Y");
-                        v.StopAnimation("Scale");
-                        v.Properties.InsertVector3("Translation", Vector3.Zero);
-                        v.Scale = Vector3.One;
-                        Canvas.SetZIndex(item, 0);
-                    }
-                }
+                ResetAllRouterGroupVisuals();
 
-                if (startIdx >= 0 && targetIdx >= 0 && startIdx != targetIdx
-                    && startIdx < ViewModel.RouterGroups.Count && targetIdx < ViewModel.RouterGroups.Count)
+                if (draggedGroup is not null && targetIdx >= 0 && targetIdx < ViewModel.RouterGroups.Count)
                 {
-                    ViewModel.RouterGroups.Move(startIdx, targetIdx);
-                    ViewModel.SaveCurrentSettings();
+                    int actualStartIdx = ViewModel.RouterGroups.IndexOf(draggedGroup);
+                    if (actualStartIdx >= 0 && actualStartIdx != targetIdx)
+                    {
+                        ViewModel.RouterGroups.RemoveAt(actualStartIdx);
+                        ViewModel.RouterGroups.Insert(targetIdx, draggedGroup);
+                        RouterGroupsListView.UpdateLayout();
+                        ResetAllRouterGroupVisuals();
+                        ViewModel.SaveCurrentSettings();
+                    }
                 }
 
                 _rgIsAnimatingDrop = false;
@@ -1506,15 +1521,15 @@ public sealed partial class MainWindow : Window
                 await ViewModel.CloseResultTabAsync(tab);
                 break;
             case "CLOSE_OTHERS":
-                await ViewModel.CloseMultipleResultTabsAsync(list.Where(t => !ReferenceEquals(t, tab)).ToList(), tab);
+                await ViewModel.CloseMultipleResultTabsAsync([.. list.Where(t => !ReferenceEquals(t, tab))], tab);
                 break;
             case "CLOSE_RIGHT":
                 int idx = list.IndexOf(tab);
                 if (idx >= 0 && idx < list.Count - 1)
-                    await ViewModel.CloseMultipleResultTabsAsync(list.Skip(idx + 1).ToList(), tab);
+                    await ViewModel.CloseMultipleResultTabsAsync([.. list.Skip(idx + 1)], tab);
                 break;
             case "CLOSE_ALL":
-                await ViewModel.CloseMultipleResultTabsAsync(list.ToList(), tab);
+                await ViewModel.CloseMultipleResultTabsAsync([.. list], tab);
                 break;
             case "MOVE_PANE":
                 ViewModel.MoveTabToOtherPane(tab);
@@ -1604,7 +1619,7 @@ public sealed partial class MainWindow : Window
             TargetUrl = tab.TargetUrl,
             Summary = tab.Summary,
             SavedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-            Results = tab.Results.ToList()
+            Results = [.. tab.Results]
         };
 
         if (StorageService.SaveResultFile(file.Path, data))

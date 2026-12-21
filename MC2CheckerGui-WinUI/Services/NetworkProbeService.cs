@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -49,16 +50,18 @@ public sealed partial class NetworkProbeService
     private readonly record struct DohCacheEntry(string Ipv4, string Ipv6, DateTime ExpiresAtUtc);
 
     private static readonly ConcurrentDictionary<string, DohCacheEntry> DohCache = new(StringComparer.Ordinal);
-    private static readonly HashSet<string> AuxiliaryHosts = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly Dictionary<string, string> Alpha3ToAlpha2 = BuildAlpha3ToAlpha2Map();
+    private static readonly HashSet<string> AuxiliaryHosts =
+    [
+        with(StringComparer.OrdinalIgnoreCase),
         "api4.ipify.org", "api6.ipify.org", "api.ipify.org",
         "ip-api.com", "ipwho.is", "1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"
-    };
+    ];
 
-    private static readonly HashSet<string> BlockedCountryCodes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "CN", "CHN", "RU", "RUS", "BY", "BLR", "KP", "PRK", "IR", "IRN", "SY", "SYR", "CU", "CUB"
-    };
+    private static readonly HashSet<string> BlockedCountryCodes =
+    [
+with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", "BLR", "KP", "PRK", "IR", "IRN", "SY", "SYR", "CU", "CUB"
+    ];
 
     [GeneratedRegex(@"^loc=([A-Za-z]{2,3})\r?$", RegexOptions.Multiline)]
     private static partial Regex RxTraceLoc();
@@ -95,7 +98,7 @@ public sealed partial class NetworkProbeService
                 string body = await resp.Content.ReadAsStringAsync(cts.Token);
                 var m = RxTraceLoc().Match(body);
                 if (!m.Success) return "-";
-                string code = m.Groups[1].Value.ToUpperInvariant();
+                string code = NormalizeCountryCode(m.Groups[1].Value);
                 if (code.Length is < 2 or > 3 || code is "XX" or "T1" || !code.All(c => c is >= 'A' and <= 'Z'))
                     return "-";
                 return code;
@@ -702,17 +705,17 @@ public sealed partial class NetworkProbeService
                 // countryCode を最優先（INNERTUBE_CONTEXT_GL は非対応時にフォールバック "US" になりやすい）
                 string explicitCountry = "";
                 var mCountry = RxGemCountry2().Match(body);
-                if (mCountry.Success) explicitCountry = mCountry.Groups[1].Value;
+                if (mCountry.Success) explicitCountry = NormalizeCountryCode(mCountry.Groups[1].Value);
 
                 string gl = explicitCountry;
                 if (string.IsNullOrEmpty(gl))
                 {
                     var m1 = RxYtInnerGl().Match(body);
-                    if (m1.Success) gl = m1.Groups[1].Value;
+                    if (m1.Success) gl = NormalizeCountryCode(m1.Groups[1].Value);
                     else
                     {
                         var m3 = RxYtGl().Match(body);
-                        if (m3.Success) gl = m3.Groups[1].Value;
+                        if (m3.Success) gl = NormalizeCountryCode(m3.Groups[1].Value);
                     }
                 }
 
@@ -737,21 +740,21 @@ public sealed partial class NetworkProbeService
         var t6 = LookupNodeExitCountryAsync(proxyClient, measureIpMode, measureTimeoutMs, cts.Token);
         await Task.WhenAll(t1, t2, t3, t4, t5, t6);
 
-        var main = t1.Result;
+        var (Reachable, Code, FinalUrl, Body, Bytes, Ms) = t1.Result;
         var dailyApi = t2.Result;
         var prodApi = t3.Result;
         var gem = t4.Result;
         var gGeo = t5.Result;
         string exitCountry = t6.Result;
 
-        if (!main.Reachable)
+        if (!Reachable)
         {
             row.Status = "DEAD";
             row.Detail = loc.Get("Detail_ConnTimeout");
             return;
         }
 
-        row.TotalMb = Math.Round((main.Bytes + gem.Bytes + gGeo.Bytes) / 1048576.0, 2);
+        row.TotalMb = Math.Round((Bytes + gem.Bytes + gGeo.Bytes) / 1048576.0, 2);
         string gemCountry = gem.Country;
         string googleGeo = gGeo.Country;
         bool hasExit = !string.IsNullOrEmpty(exitCountry) && exitCountry != "-";
@@ -812,18 +815,18 @@ public sealed partial class NetworkProbeService
                        || googleGeoBlocked
                        || gemBlocked
                        || apiGeoBlocked
-                       || main.FinalUrl.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
-                       || main.Body.Contains("not available in your country", StringComparison.OrdinalIgnoreCase)
-                       || main.Body.Contains("not currently available in your location", StringComparison.OrdinalIgnoreCase)
-                       || main.Body.Contains("UNSUPPORTED_LOCATION", StringComparison.OrdinalIgnoreCase)
-                       || main.Code == 403;
+                       || FinalUrl.Contains("unsupported", StringComparison.OrdinalIgnoreCase)
+                       || Body.Contains("not available in your country", StringComparison.OrdinalIgnoreCase)
+                       || Body.Contains("not currently available in your location", StringComparison.OrdinalIgnoreCase)
+                       || Body.Contains("UNSUPPORTED_LOCATION", StringComparison.OrdinalIgnoreCase)
+                       || Code == 403;
 
         if (blocked)
         {
             row.Status = "NG";
             int reasonCode = apiGeoBlocked
                 ? (IsApiGeoBlocked(dailyApi.Code, dailyApi.Body) ? dailyApi.Code : prodApi.Code)
-                : main.Code;
+                : Code;
             row.Detail = loc.Format("Detail_AgUnsupportedFmt", BuildRegionDetailLabel(), reasonCode);
         }
         else if (apiFailed)
@@ -831,12 +834,12 @@ public sealed partial class NetworkProbeService
             row.Status = "NG";
             row.Detail = loc.Format("Detail_AgApiFailFmt", BuildRegionDetailLabel(), failedApiCode);
         }
-        else if (main.Code is >= 200 and <= 399 && !string.IsNullOrEmpty(primaryRegion))
+        else if (Code is >= 200 and <= 399 && !string.IsNullOrEmpty(primaryRegion))
         {
             row.Status = "OK";
             row.Detail = loc.Format("Detail_AgOkFmt", BuildRegionDetailLabel());
         }
-        else if (main.Code is >= 200 and <= 399 && gem.FinalUrl.Contains("consent.google.com", StringComparison.OrdinalIgnoreCase))
+        else if (Code is >= 200 and <= 399 && gem.FinalUrl.Contains("consent.google.com", StringComparison.OrdinalIgnoreCase))
         {
             row.Status = "OK";
             row.Detail = loc.Format("Detail_AgConsentFmt", countryDisplay);
@@ -844,19 +847,56 @@ public sealed partial class NetworkProbeService
         else
         {
             row.Status = "NG";
-            row.Detail = loc.Format("Detail_AgUndeterminedFmt", BuildRegionDetailLabel(), main.Code);
+            row.Detail = loc.Format("Detail_AgUndeterminedFmt", BuildRegionDetailLabel(), Code);
         }
 
         var (v4, v6) = await dohTask;
-        ApplyProbeIpsAndLatency(row, v4, v6, host, main.Ms, measureIpMode);
+        ApplyProbeIpsAndLatency(row, v4, v6, host, Ms, measureIpMode);
     }
 
     private static string ExtractGeminiCountryCode(string body)
     {
         var m1 = RxGemCountry1().Match(body);
-        if (m1.Success) return m1.Groups[1].Value;
+        if (m1.Success) return NormalizeCountryCode(m1.Groups[1].Value);
         var m2 = RxGemCountry2().Match(body);
-        return m2.Success ? m2.Groups[1].Value : "";
+        return m2.Success ? NormalizeCountryCode(m2.Groups[1].Value) : "";
+    }
+
+    private static Dictionary<string, string> BuildAlpha3ToAlpha2Map()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var culture in CultureInfo.GetCultures(CultureTypes.SpecificCultures))
+        {
+            try
+            {
+                var ri = new RegionInfo(culture.Name);
+                if (ri.ThreeLetterISORegionName.Length == 3 && ri.TwoLetterISORegionName.Length == 2)
+                    map.TryAdd(ri.ThreeLetterISORegionName, ri.TwoLetterISORegionName.ToUpperInvariant());
+            }
+            catch
+            {
+                // 一部の未対応カルチャは無視
+            }
+        }
+
+        map.TryAdd("PRK", "KP");
+        map.TryAdd("ATA", "AQ");
+        map.TryAdd("PSE", "PS");
+        map.TryAdd("ESH", "EH");
+        map.TryAdd("MAC", "MO");
+        map.TryAdd("TWN", "TW");
+        map.TryAdd("HKG", "HK");
+        return map;
+    }
+
+    /// <summary>ISO 3166-1 alpha-3（例: JPN）を alpha-2（例: JP）に正規化する。</summary>
+    public static string NormalizeCountryCode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string code = raw.Trim().ToUpperInvariant();
+        if (code.Length == 3 && Alpha3ToAlpha2.TryGetValue(code, out var alpha2))
+            return alpha2;
+        return code;
     }
 
     private static void ApplyProbeIpsAndLatency(MeasureResult row, string v4, string v6, string host, double ms, string measureIpMode)

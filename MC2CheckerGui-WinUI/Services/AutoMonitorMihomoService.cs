@@ -28,8 +28,8 @@ public sealed class AutoMonitorMihomoService : IDisposable
     private readonly HttpClient _apiClient;
     private Process? _process;
     private string _sessionSecret = "";
-    private List<string> _localNodes = new();
-    private Dictionary<string, string> _suffixStripMap = new(StringComparer.OrdinalIgnoreCase);
+    private List<string> _localNodes = [];
+    private Dictionary<string, string> _suffixStripMap = [with(StringComparer.OrdinalIgnoreCase)];
 
     public bool IsRunning => _process is { HasExited: false };
     public IReadOnlyList<string> LocalNodes => _localNodes;

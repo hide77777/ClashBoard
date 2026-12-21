@@ -210,10 +210,10 @@ public sealed class SpeedTestService
         {
             try
             {
-                var info = await ipTask;
-                detectedIpVer = info.IpVersion;
-                detectedIp = info.IpAddress;
-                detectedHost = info.Host;
+                var (IpVersion, IpAddress, Host) = await ipTask;
+                detectedIpVer = IpVersion;
+                detectedIp = IpAddress;
+                detectedHost = Host;
             }
             catch { }
         }
@@ -419,10 +419,10 @@ public sealed class SpeedTestService
             string ipAddr = "-";
             try
             {
-                var info = await ipTask;
-                ipVer = info.IpVersion;
-                ipAddr = info.IpAddress;
-                finalHost = info.Host;
+                var (IpVersion, IpAddress, Host) = await ipTask;
+                ipVer = IpVersion;
+                ipAddr = IpAddress;
+                finalHost = Host;
             }
             catch { }
 
@@ -675,10 +675,10 @@ public sealed class SpeedTestService
             string ipAddr = "-";
             try
             {
-                var info = await ipTask;
-                ipVer = info.IpVersion;
-                ipAddr = info.IpAddress;
-                finalHost = info.Host;
+                var (IpVersion, IpAddress, Host) = await ipTask;
+                ipVer = IpVersion;
+                ipAddr = IpAddress;
+                finalHost = Host;
             }
             catch { }
 

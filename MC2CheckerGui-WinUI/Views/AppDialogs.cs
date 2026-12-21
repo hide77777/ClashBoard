@@ -216,10 +216,9 @@ public static class AppDialogs
         var res = await ShowDialogSerializedAsync(dlg);
         if (res != ContentDialogResult.Primary) return null;
 
-        return checkItems
+        return [.. checkItems
             .Where(cb => cb.IsChecked == true)
-            .Select(cb => (RouterProxyGroupItem)cb.Tag)
-            .ToList();
+            .Select(cb => (RouterProxyGroupItem)cb.Tag)];
     }
 
     // §4.5 未保存タブ閉じる確認ダイアログ（単一 / 複数タブ対応）
@@ -491,7 +490,7 @@ public static class AppDialogs
         try
         {
             var result = await ShowDialogSerializedAsync(dlg);
-            return result == ContentDialogResult.Primary ? checkedIps.ToList() : null;
+            return result == ContentDialogResult.Primary ? [.. checkedIps] : null;
         }
         finally
         {
@@ -962,14 +961,14 @@ public static class AppDialogs
                 availPanel.Children.Add(CreatePillCard(k, isEnabledPane: false));
         }
 
-        activePanel.ChildrenTransitions = new TransitionCollection
-        {
+        activePanel.ChildrenTransitions =
+        [
             new RepositionThemeTransition()
-        };
-        availPanel.ChildrenTransitions = new TransitionCollection
-        {
+        ];
+        availPanel.ChildrenTransitions =
+        [
             new RepositionThemeTransition()
-        };
+        ];
 
         activePanel.AllowDrop = true;
         activePanel.DragOver += (_, e) => e.AcceptedOperation = DataPackageOperation.Move;
@@ -1060,7 +1059,7 @@ public static class AppDialogs
         var btnReset = new Button { Content = loc.Get("Conn_Dlg_Reset"), MinWidth = 96 };
         var btnCancel = new Button { Content = loc.Get("Tg_BtnCancel"), MinWidth = 88 };
 
-        btnApply.Click += (_, _) => onApply?.Invoke(activeKeys.ToList());
+        btnApply.Click += (_, _) => onApply?.Invoke([.. activeKeys]);
         btnSave.Click += (_, _) => { saved = true; dlg?.Hide(); };
         btnReset.Click += (_, _) =>
         {
@@ -1239,7 +1238,7 @@ public static class AppDialogs
         root.Children.Add(bottomBar);
 
         win.Content = root;
-        DarkWindowHelper.InitializeDarkWindow(win, root, 1020, 720);
+        DarkWindowHelper.InitializeDarkWindow(win, root, 1020, 720, ownerWindow);
 
         var pollTimer = win.DispatcherQueue.CreateTimer();
         pollTimer.Interval = TimeSpan.FromMilliseconds(1500);
@@ -1365,7 +1364,7 @@ public static class AppDialogs
         return tcs.Task;
     }
 
-    private static readonly object YouTubeEnvLock = new();
+    private static readonly Lock YouTubeEnvLock = new();
     private static Task<CoreWebView2Environment>? _cachedYouTubeWebViewEnvTask;
 
     internal static Task<CoreWebView2Environment> CreateYouTubeWebViewEnvironmentAsync()

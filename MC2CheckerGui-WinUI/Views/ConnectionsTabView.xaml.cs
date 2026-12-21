@@ -30,6 +30,12 @@ public sealed partial class ConnectionsTabView : UserControl
     private bool _isDragSelectingRows;
     private int _dragSelectAnchorIndex = -1;
     private int _dragSelectCurrentIndex = -1;
+    private bool _isRestoringScroll;
+    private bool _scrollEventsAttached;
+    private long _scrollRestoreVersion;
+    private double _pinnedScrollOffset;
+    private long _lastUserScrollInputTick;
+    private const long UserScrollWindowMs = 800;
 
     private static void PopulateTextWithFlags(StackPanel panel, string text, Brush foreground)
         => FlagIconHelper.PopulateTextWithFlags(panel, text, foreground, flagWidth: 15, flagHeight: 10, flagRightMargin: 2);
@@ -108,6 +114,7 @@ public sealed partial class ConnectionsTabView : UserControl
 
         _vm.GetVisibleItemsProvider = GetVisibleItems;
         _vm.ReplaceListPreservingView = ReplaceListPreservingView;
+        _vm.PreserveScrollView = PreserveScrollView;
         _vm.ColumnsLayoutChanged += (_, _) => RebuildHeaderAndRows();
         _vm.PropertyChanged += (_, e) =>
         {
@@ -139,28 +146,103 @@ public sealed partial class ConnectionsTabView : UserControl
         RebuildHeaderAndRows();
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs e)
+    private static ScrollViewer? FindScrollViewer(DependencyObject root)
     {
-        if (VisualTreeHelper.GetChildrenCount(ConnectionsListView) > 0
-            && VisualTreeHelper.GetChild(ConnectionsListView, 0) is Border border
-            && border.Child is ScrollViewer sv)
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
         {
-            _listScrollViewer = sv;
-            sv.ViewChanged += (_, _) => _vm?.NotifyUserScrolled();
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ScrollViewer sv)
+                return sv;
+            var found = FindScrollViewer(child);
+            if (found is not null)
+                return found;
+        }
+        return null;
+    }
+
+    private bool IsUserScrollingActive()
+    {
+        if (_vm?.IsPointerPressed == true) return true;
+        return Environment.TickCount64 - _lastUserScrollInputTick < UserScrollWindowMs;
+    }
+
+    private void MarkUserScrollInput()
+    {
+        _lastUserScrollInputTick = Environment.TickCount64;
+        _scrollRestoreVersion++;
+        _vm?.NotifyUserScrolled();
+    }
+
+    private void EnsureScrollViewer()
+    {
+        if (_listScrollViewer is null)
+        {
+            _listScrollViewer = FindScrollViewer(ConnectionsListView);
+            if (_listScrollViewer is not null && !_scrollEventsAttached)
+            {
+                _scrollEventsAttached = true;
+                _pinnedScrollOffset = _listScrollViewer.VerticalOffset;
+                _listScrollViewer.ViewChanged += OnListViewScrollChanged;
+            }
+        }
+    }
+
+    private void OnListViewScrollChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_listScrollViewer is null || _isRestoringScroll) return;
+
+        double current = _listScrollViewer.VerticalOffset;
+        if (IsUserScrollingActive())
+        {
+            _pinnedScrollOffset = current;
+            _vm?.NotifyUserScrolled();
+            return;
         }
 
-        ConnectionsListView.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, _) => _vm?.NotifyUserScrolled()), true);
+        // ユーザー操作以外の勝手なスクロール（ソート・追加時のアンカー追従など）は元の位置へ引き戻す
+        double clampedPinned = Math.Clamp(_pinnedScrollOffset, 0, Math.Max(0, _listScrollViewer.ScrollableHeight));
+        if (Math.Abs(current - clampedPinned) > 0.5)
+        {
+            _isRestoringScroll = true;
+            try
+            {
+                _listScrollViewer.ChangeView(null, clampedPinned, null, disableAnimation: true);
+            }
+            finally
+            {
+                _isRestoringScroll = false;
+            }
+        }
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        EnsureScrollViewer();
+
+        ConnectionsListView.AddHandler(BringIntoViewRequestedEvent, new TypedEventHandler<UIElement, BringIntoViewRequestedEventArgs>((_, args) =>
+        {
+            if (!IsUserScrollingActive())
+                args.Handled = true;
+        }), true);
+        ConnectionsListView.AddHandler(PointerWheelChangedEvent, new PointerEventHandler((_, _) =>
+        {
+            MarkUserScrollInput();
+        }), true);
         ConnectionsListView.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) =>
         {
-            if (_vm is not null) _vm.IsPointerPressed = true;
+            _lastUserScrollInputTick = Environment.TickCount64;
+            _scrollRestoreVersion++;
+            _vm?.IsPointerPressed = true;
         }), true);
         ConnectionsListView.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, _) =>
         {
-            if (_vm is not null) _vm.IsPointerPressed = false;
+            _lastUserScrollInputTick = Environment.TickCount64;
+            _vm?.IsPointerPressed = false;
         }), true);
         ConnectionsListView.AddHandler(PointerCaptureLostEvent, new PointerEventHandler((_, _) =>
         {
-            if (_vm is not null) _vm.IsPointerPressed = false;
+            _vm?.IsPointerPressed = false;
         }), true);
     }
 
@@ -181,29 +263,84 @@ public sealed partial class ConnectionsTabView : UserControl
         return set;
     }
 
+    private void PreserveScrollView(Action updateAction)
+    {
+        EnsureScrollViewer();
+        if (_listScrollViewer is null)
+        {
+            updateAction();
+            return;
+        }
+
+        // ユーザー操作中でなければ直前に記録した固定位置を基準にする
+        if (IsUserScrollingActive())
+            _pinnedScrollOffset = _listScrollViewer.VerticalOffset;
+
+        double savedOffset = _pinnedScrollOffset;
+        long version = ++_scrollRestoreVersion;
+
+        _isRestoringScroll = true;
+        try
+        {
+            updateAction();
+            RestoreScrollOffsetImmediate(savedOffset);
+        }
+        finally
+        {
+            _isRestoringScroll = false;
+        }
+
+        // レイアウト確定後の遅延スクロール調整（アンカー追従など）を元に戻す
+        DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (_listScrollViewer is null || _scrollRestoreVersion != version) return;
+            if (IsUserScrollingActive() || _vm?.IsContextMenuOpen == true) return;
+            double target = Math.Clamp(_pinnedScrollOffset, 0, Math.Max(0, _listScrollViewer.ScrollableHeight));
+            if (Math.Abs(_listScrollViewer.VerticalOffset - target) > 0.5)
+            {
+                _isRestoringScroll = true;
+                try
+                {
+                    RestoreScrollOffsetImmediate(target);
+                }
+                finally
+                {
+                    _isRestoringScroll = false;
+                }
+            }
+        });
+    }
+
+    private void RestoreScrollOffsetImmediate(double targetOffset)
+    {
+        if (_listScrollViewer is null) return;
+        double clamped = Math.Max(0, targetOffset);
+        if (Math.Abs(_listScrollViewer.VerticalOffset - clamped) > 0.5)
+        {
+            _listScrollViewer.ChangeView(null, clamped, null, disableAnimation: true);
+        }
+    }
+
     private void ReplaceListPreservingView(Action replaceAction)
     {
-        double? offset = _listScrollViewer?.VerticalOffset;
         var selectedIds = ConnectionsListView.SelectedItems
             .OfType<ConnectionItem>()
             .Select(i => i.Id)
             .ToHashSet(StringComparer.Ordinal);
 
-        replaceAction();
-
-        if (selectedIds.Count > 0 && _vm is not null)
+        PreserveScrollView(() =>
         {
-            foreach (var item in _vm.DisplayedConnections)
+            replaceAction();
+
+            if (selectedIds.Count > 0 && _vm is not null)
             {
-                if (selectedIds.Contains(item.Id))
-                    ConnectionsListView.SelectedItems.Add(item);
+                foreach (var item in _vm.DisplayedConnections)
+                {
+                    if (selectedIds.Contains(item.Id))
+                        ConnectionsListView.SelectedItems.Add(item);
+                }
             }
-        }
-
-        if (offset.HasValue && _listScrollViewer is not null)
-        {
-            _listScrollViewer.ChangeView(null, offset.Value, null, true);
-        }
+        });
     }
 
     private void UpdateCollectButtonVisual()
@@ -468,48 +605,73 @@ public sealed partial class ConnectionsTabView : UserControl
     {
         flyout.Opened += (_, _) =>
         {
-            if (_vm is not null) _vm.IsContextMenuOpen = true;
+            _vm?.IsContextMenuOpen = true;
         };
         flyout.Closed += (_, _) =>
         {
-            if (_vm is not null) _vm.IsContextMenuOpen = false;
+            _vm?.IsContextMenuOpen = false;
         };
     }
 
     private void AutoFitColumn(string colKey)
     {
         if (_vm is null || colKey == "Close") return;
-        var def = ConnectionsViewModel.AllColumnDefs.First(d => d.Key == colKey);
-        string headerText = LocalizationService.Instance.Get(def.LocKey) + " ▼";
-
-        double maxWidth = MeasureTextWidth(headerText) + 24;
-        double pad = def.HasEmoji ? 28 : 18;
-
-        foreach (var item in _vm.DisplayedConnections)
-        {
-            string val = ConnectionsViewModel.GetStringColumnValue(item, colKey);
-            if (string.IsNullOrEmpty(val)) continue;
-            double w = MeasureTextWidth(val) + pad;
-            if (w > maxWidth) maxWidth = w;
-        }
-
-        _vm.ColumnWidths[colKey] = Math.Clamp(Math.Ceiling(maxWidth), 46, 900);
+        AutoFitColumnCore(colKey);
         RebuildHeaderAndRows();
     }
 
     private void AutoFitAllColumns()
     {
         if (_vm is null) return;
+        bool changed = false;
         foreach (var key in _vm.ActiveColumnKeys.ToList())
         {
-            if (key != "Close")
-                AutoFitColumn(key);
+            if (key == "Close") continue;
+            AutoFitColumnCore(key);
+            changed = true;
         }
+        if (changed)
+            RebuildHeaderAndRows();
+    }
+
+    private void AutoFitColumnCore(string colKey)
+    {
+        if (_vm is null) return;
+        var def = ConnectionsViewModel.AllColumnDefs.First(d => d.Key == colKey);
+        string headerText = LocalizationService.Instance.Get(def.LocKey) + " ▼";
+
+        double maxWidth = MeasureTextWidth(headerText) + 24;
+        // セルの左右 Margin="6,0" (=12px) と視認性のための余白
+        double pad = def.HasEmoji ? 20 : 18;
+        var measurePanel = def.HasEmoji ? new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 } : null;
+        var measureBrush = new SolidColorBrush(Colors.White);
+
+        foreach (var item in _vm.DisplayedConnections)
+        {
+            string val = ConnectionsViewModel.GetStringColumnValue(item, colKey);
+            if (string.IsNullOrEmpty(val)) continue;
+
+            double contentWidth = measurePanel is not null
+                ? MeasureFlagPanelWidth(measurePanel, val, measureBrush)
+                : MeasureTextWidth(val);
+            double w = contentWidth + pad;
+            if (w > maxWidth) maxWidth = w;
+        }
+
+        _vm.ColumnWidths[colKey] = Math.Clamp(Math.Ceiling(maxWidth), 46, 900);
+    }
+
+    private static double MeasureFlagPanelWidth(StackPanel panel, string text, Brush foreground)
+    {
+        // 実描画(PopulateTextWithFlags)と同じ要素構成（国旗 Image + Spacing + IsColorFontEnabled TextBlock）で計測する
+        PopulateTextWithFlags(panel, text, foreground);
+        panel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return panel.DesiredSize.Width;
     }
 
     private static double MeasureTextWidth(string text)
     {
-        var tb = new TextBlock { Text = text, FontSize = 12 };
+        var tb = new TextBlock { Text = text, FontSize = 12, IsColorFontEnabled = true };
         tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         return tb.DesiredSize.Width;
     }
@@ -524,8 +686,7 @@ public sealed partial class ConnectionsTabView : UserControl
         dp.SetText(string.Join(Environment.NewLine, selected.Select(i => ConnectionsViewModel.GetStringColumnValue(i, colKey))));
         Clipboard.SetContent(dp);
 
-        if (_mainVm is not null)
-            _mainVm.StatusBarText = LocalizationService.Instance.Format("Conn_StatusCopiedFmt", selected.Count);
+        _mainVm?.StatusBarText = LocalizationService.Instance.Format("Conn_StatusCopiedFmt", selected.Count);
     }
 
     private void CopySelectedRowsToClipboard()
@@ -542,8 +703,7 @@ public sealed partial class ConnectionsTabView : UserControl
         dp.SetText(string.Join(Environment.NewLine, lines));
         Clipboard.SetContent(dp);
 
-        if (_mainVm is not null)
-            _mainVm.StatusBarText = LocalizationService.Instance.Format("Conn_StatusCopiedFmt", selected.Count);
+        _mainVm?.StatusBarText = LocalizationService.Instance.Format("Conn_StatusCopiedFmt", selected.Count);
     }
 
     private async System.Threading.Tasks.Task CloseSelectedItemsAsync()
@@ -555,6 +715,11 @@ public sealed partial class ConnectionsTabView : UserControl
 
     private void OnListViewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.PageUp or VirtualKey.PageDown or VirtualKey.Home or VirtualKey.End or VirtualKey.Space)
+        {
+            MarkUserScrollInput();
+        }
+
         var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
         bool isCtrl = ctrl.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (isCtrl && e.Key == VirtualKey.C)
@@ -616,7 +781,7 @@ public sealed partial class ConnectionsTabView : UserControl
 
     private void OnClearSearchClick(object sender, RoutedEventArgs e)
     {
-        if (_vm is not null) _vm.SearchText = "";
+        _vm?.SearchText = "";
     }
 
     private void OnOpenMc2BrowserClick(object sender, RoutedEventArgs e)

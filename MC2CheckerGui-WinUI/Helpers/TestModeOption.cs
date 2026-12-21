@@ -15,7 +15,7 @@ public sealed record TestModeOption(
 {
     public string DisplayName => LocalizationService.Instance.Get(LocKey);
 
-    public static readonly IReadOnlyList<TestModeOption> All =
+    public static readonly IReadOnlyList<TestModeOption> All = (TestModeOption[])
     [
         new("PING_204",     "Mode_Ping204",     "http://www.gstatic.com/generate_204",                                 true,  true,  true,  true,  true),
         new("GOOGLE_SPEED", "Mode_GoogleSpeed", "https://www.google.com/",                                             true,  true,  true,  true,  false),

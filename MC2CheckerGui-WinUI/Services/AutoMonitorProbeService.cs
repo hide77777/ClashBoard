@@ -24,22 +24,16 @@ public sealed record MicroSpeedOutcome(
     double TrafficMb);
 
 /// <summary>自動監視用 Layer2 / Layer3 プローブ・マイクロ速度テスト・事前判定</summary>
-public sealed class AutoMonitorProbeService : IDisposable
+public sealed class AutoMonitorProbeService(AutoMonitorMihomoService mihomo) : IDisposable
 {
     private static readonly Regex YtCountryRegex = new("\"countryCode\"\\s*:\\s*\"([A-Z]{2})\"", RegexOptions.Compiled);
-    private static readonly HashSet<string> BlockedCountries = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "CN", "CHN", "RU", "RUS", "BY", "BLR", "KP", "PRK", "IR", "IRN", "SY", "SYR", "CU", "CUB"
-    };
+    private static readonly HashSet<string> BlockedCountries =
+    [
+with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", "BLR", "KP", "PRK", "IR", "IRN", "SY", "SYR", "CU", "CUB"
+    ];
 
-    private readonly AutoMonitorMihomoService _mihomo;
-    private readonly HttpClient _serialClient;
-
-    public AutoMonitorProbeService(AutoMonitorMihomoService mihomo)
-    {
-        _mihomo = mihomo;
-        _serialClient = CreateProxyClient(AutoMonitorMihomoService.SerialMixedPort, TimeSpan.FromSeconds(10));
-    }
+    private readonly AutoMonitorMihomoService _mihomo = mihomo;
+    private readonly HttpClient _serialClient = CreateProxyClient(AutoMonitorMihomoService.SerialMixedPort, TimeSpan.FromSeconds(10));
 
     private static HttpClient CreateProxyClient(int port, TimeSpan timeout)
         => MihomoHttpHelper.CreateProxyClient(port, timeout, ignoreSslErrors: true);
@@ -181,7 +175,7 @@ public sealed class AutoMonitorProbeService : IDisposable
     {
         var results = new ConcurrentDictionary<string, MonitorProbeOutcome>(StringComparer.Ordinal);
         if (localNodes.Count == 0 || !_mihomo.IsRunning)
-            return new Dictionary<string, MonitorProbeOutcome>(results);
+            return [with(results)];
 
         int concurrency = Math.Clamp(Math.Min(maxConcurrency, localNodes.Count), 1, AutoMonitorMihomoService.MaxWorkers);
         var slots = new ConcurrentQueue<int>();

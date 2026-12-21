@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -13,7 +14,7 @@ namespace MC2CheckerGui.Helpers;
 /// <summary>国旗 SVG のキャッシュおよびテキスト混在描画の共通ヘルパー</summary>
 public static class FlagIconHelper
 {
-    private static readonly Dictionary<string, SvgImageSource?> FlagSourceCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, SvgImageSource?> FlagSourceCache = [with(StringComparer.OrdinalIgnoreCase)];
 
     public static SvgImageSource? GetCachedFlagSource(string code)
     {
@@ -88,6 +89,9 @@ public static class FlagIconHelper
         return code is not null ? GetCachedFlagSource(code) : null;
     }
 
+    private sealed record FlagPanelCacheEntry(string? Text, Brush Foreground, double FlagWidth, double FlagHeight, double FlagRightMargin);
+    private static readonly ConditionalWeakTable<StackPanel, FlagPanelCacheEntry> PanelRenderCache = [];
+
     public static void PopulateTextWithFlags(
         StackPanel panel,
         string? text,
@@ -96,6 +100,18 @@ public static class FlagIconHelper
         double flagHeight = 11,
         double flagRightMargin = 4)
     {
+        if (PanelRenderCache.TryGetValue(panel, out var prev)
+            && string.Equals(prev.Text, text, StringComparison.Ordinal)
+            && ReferenceEquals(prev.Foreground, foreground)
+            && prev.FlagWidth == flagWidth
+            && prev.FlagHeight == flagHeight
+            && prev.FlagRightMargin == flagRightMargin)
+        {
+            return;
+        }
+
+        PanelRenderCache.AddOrUpdate(panel, new FlagPanelCacheEntry(text, foreground, flagWidth, flagHeight, flagRightMargin));
+
         panel.Children.Clear();
         if (string.IsNullOrEmpty(text)) return;
 

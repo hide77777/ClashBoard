@@ -19,8 +19,8 @@ public static unsafe partial class DragCursorHelper
     private static readonly PropertyInfo? ProtectedCursorProp =
         typeof(UIElement).GetProperty("ProtectedCursor", BindingFlags.Instance | BindingFlags.NonPublic);
 
-    private static readonly ConditionalWeakTable<UIElement, object> AttachedGrabElements = new();
-    private static readonly ConditionalWeakTable<UIElement, object> AttachedArrowElements = new();
+    private static readonly ConditionalWeakTable<UIElement, object> AttachedGrabElements = [];
+    private static readonly ConditionalWeakTable<UIElement, object> AttachedArrowElements = [];
 
     private static readonly Guid IInputCursorStaticsInteropIid = new("ac6f5065-90c4-46ce-beb7-05e138e54117");
 

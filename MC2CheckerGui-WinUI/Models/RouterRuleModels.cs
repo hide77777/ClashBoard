@@ -28,18 +28,18 @@ public sealed partial class RouterRuleEntryViewModel : ObservableObject
     public int RuleCount { get; set; }
     public RouterRuleProviderInfo? Provider { get; set; }
 
-    [ObservableProperty] private bool _isRuleEnabled = true;
-    [ObservableProperty] private bool _isSelected;
-    [ObservableProperty] private bool _isExpanded;
-    [ObservableProperty] private bool _isLoadingContent;
-    [ObservableProperty] private bool _isBinaryMrs;
-    [ObservableProperty] private string _entryFilterText = "";
-    [ObservableProperty] private string _rawFileContent = "";
-    [ObservableProperty] private string _resolvedRemotePath = "";
-    [ObservableProperty] private string _statusNote = "";
+    [ObservableProperty] public partial bool IsRuleEnabled { get; set; } = true;
+    [ObservableProperty] public partial bool IsSelected { get; set; }
+    [ObservableProperty] public partial bool IsExpanded { get; set; }
+    [ObservableProperty] public partial bool IsLoadingContent { get; set; }
+    [ObservableProperty] public partial bool IsBinaryMrs { get; set; }
+    [ObservableProperty] public partial string EntryFilterText { get; set; } = "";
+    [ObservableProperty] public partial string RawFileContent { get; set; } = "";
+    [ObservableProperty] public partial string ResolvedRemotePath { get; set; } = "";
+    [ObservableProperty] public partial string StatusNote { get; set; } = "";
 
     public bool IsRuleSet => string.Equals(RuleType, "RuleSet", StringComparison.OrdinalIgnoreCase) && Provider is not null;
-    public ObservableCollection<string> AllEntries { get; } = new();
-    public ObservableCollection<string> FilteredEntries { get; } = new();
+    public ObservableCollection<string> AllEntries { get; } = [];
+    public ObservableCollection<string> FilteredEntries { get; } = [];
 }
 

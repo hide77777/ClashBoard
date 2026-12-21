@@ -47,7 +47,7 @@ public sealed class AppSettings
     public string NodeExcludeText { get; set; } = "×2 ipv6";
     public string ResultFilterText { get; set; } = "";
     public string ResultExcludeText { get; set; } = "";
-    public Dictionary<int, double> ResultColumnWidths { get; set; } = new();
+    public Dictionary<int, double> ResultColumnWidths { get; set; } = [];
 
     public int UiUpdateIntervalMs { get; set; } = 500;
     public int MeasureTimeoutMs { get; set; } = 5000;
@@ -73,7 +73,7 @@ public sealed class AppSettings
         if (string.IsNullOrWhiteSpace(SelectedTestModeTag)) SelectedTestModeTag = "PING_204";
         if (string.IsNullOrWhiteSpace(MeasureIpMode)) MeasureIpMode = "IPV4";
         if (ConnectionUpdateIntervalMs is not (100 or 200 or 500 or 1000)) ConnectionUpdateIntervalMs = 1000;
-        ResultColumnWidths ??= new();
+        ResultColumnWidths ??= [];
         AutoMonitor ??= new AutoMonitorConfig();
         AutoMonitor.Normalize();
     }
@@ -463,7 +463,7 @@ public sealed class ConnectionsResponse
     [JsonPropertyName("downloadTotal")] public long DownloadTotal { get; set; }
     [JsonPropertyName("uploadTotal")] public long UploadTotal { get; set; }
     [JsonPropertyName("memory")] public long Memory { get; set; }
-    [JsonPropertyName("connections")] public List<ConnectionItem> Connections { get; set; } = new();
+    [JsonPropertyName("connections")] public List<ConnectionItem> Connections { get; set; } = [];
 }
 
 public sealed class ConnectionMetadata
@@ -485,7 +485,7 @@ public partial class ConnectionItem : ObservableObject
     [JsonPropertyName("upload")] public long Upload { get; set; }
     [JsonPropertyName("download")] public long Download { get; set; }
     [JsonPropertyName("start")] public DateTimeOffset Start { get; set; }
-    [JsonPropertyName("chains")] public List<string> Chains { get; set; } = new();
+    [JsonPropertyName("chains")] public List<string> Chains { get; set; } = [];
     [JsonPropertyName("rule")] public string Rule { get; set; } = "";
     [JsonPropertyName("rulePayload")] public string RulePayload { get; set; } = "";
 
@@ -515,14 +515,47 @@ public partial class ConnectionItem : ObservableObject
     [JsonIgnore] public string DownloadTotalText { get; private set; } = "0 B";
     [JsonIgnore] public string UploadTotalText { get; private set; } = "0 B";
     [JsonIgnore] public string DurationText { get; private set; } = "0s";
-    [JsonIgnore] public string SearchTarget { get; private set; } = "";
+
+    private string _searchTarget = "";
+    private bool _searchTargetDirty = true;
+
+    [JsonIgnore]
+    public string SearchTarget
+    {
+        get
+        {
+            if (_searchTargetDirty)
+            {
+                RebuildSearchTarget();
+                _searchTargetDirty = false;
+            }
+            return _searchTarget;
+        }
+    }
 
     private static readonly SolidColorBrush ActiveRowBrush = new(Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
     private static readonly SolidColorBrush ClosedRowBrush = new(Color.FromArgb(255, 0x85, 0x85, 0x85));
 
     [JsonIgnore] public SolidColorBrush ForegroundBrush => IsActive ? ActiveRowBrush : ClosedRowBrush;
 
-    private bool _hasPendingUiNotification;
+    [Flags]
+    private enum DirtyProps
+    {
+        None = 0,
+        ActiveState = 1 << 0,
+        DlSpeed = 1 << 1,
+        UlSpeed = 1 << 2,
+        DlTotal = 1 << 3,
+        UlTotal = 1 << 4,
+        Duration = 1 << 5
+    }
+
+    private DirtyProps _dirtyProps;
+    private long _lastFormattedDlSpeed = -1;
+    private long _lastFormattedUlSpeed = -1;
+    private long _lastFormattedDlTotal = -1;
+    private long _lastFormattedUlTotal = -1;
+    private int _lastFormattedDurationSec = -1;
 
     public void InitializeStaticDisplay(double downSpeed, double upSpeed, DateTimeOffset now)
     {
@@ -556,27 +589,39 @@ public partial class ConnectionItem : ObservableObject
         UploadSpeedBps = upSpeed;
         IsActive = true;
 
+        _lastFormattedDlSpeed = (long)downSpeed;
+        _lastFormattedUlSpeed = (long)upSpeed;
+        _lastFormattedDlTotal = Download;
+        _lastFormattedUlTotal = Upload;
+        _lastFormattedDurationSec = Math.Max(0, (int)(now - Start).TotalSeconds);
+
         DownloadSpeedText = FormatSpeed(downSpeed);
         UploadSpeedText = FormatSpeed(upSpeed);
         DownloadTotalText = FormatSize(Download);
         UploadTotalText = FormatSize(Upload);
         DurationText = FormatDuration(now - Start);
 
-        RebuildSearchTarget();
+        _searchTargetDirty = true;
     }
 
     public void ApplyLiveUpdate(long download, long upload, double downSpeed, double upSpeed, bool isActive, DateTimeOffset now, bool notifyUi)
     {
+        int durSec = Math.Max(0, (int)(now - Start).TotalSeconds);
+
         // クローズ済み行は接続時間（DurationText）のみ更新する
         if (!IsActive && !isActive)
         {
-            string closedDuration = FormatDuration(now - Start);
-            if (DurationText != closedDuration)
+            if (durSec != _lastFormattedDurationSec)
             {
-                DurationText = closedDuration;
-                RebuildSearchTarget();
-                _hasPendingUiNotification = true;
-                if (notifyUi) FlushUiNotifications();
+                _lastFormattedDurationSec = durSec;
+                string closedDuration = FormatDurationSeconds(durSec);
+                if (DurationText != closedDuration)
+                {
+                    DurationText = closedDuration;
+                    _searchTargetDirty = true;
+                    _dirtyProps |= DirtyProps.Duration;
+                    if (notifyUi) FlushUiNotifications();
+                }
             }
             return;
         }
@@ -588,54 +633,101 @@ public partial class ConnectionItem : ObservableObject
         UploadSpeedBps = upSpeed;
         IsActive = isActive;
 
-        string newDlSpeed = FormatSpeed(downSpeed);
-        string newUlSpeed = FormatSpeed(upSpeed);
-        string newDlTotal = FormatSize(download);
-        string newUlTotal = FormatSize(upload);
-        string newDuration = FormatDuration(now - Start);
+        if (activeChanged) _dirtyProps |= DirtyProps.ActiveState;
 
-        bool dlSpdChanged = DownloadSpeedText != newDlSpeed;
-        bool ulSpdChanged = UploadSpeedText != newUlSpeed;
-        bool dlTotChanged = DownloadTotalText != newDlTotal;
-        bool ulTotChanged = UploadTotalText != newUlTotal;
-        bool durChanged = DurationText != newDuration;
+        bool anyChanged = activeChanged;
 
-        if (dlSpdChanged) DownloadSpeedText = newDlSpeed;
-        if (ulSpdChanged) UploadSpeedText = newUlSpeed;
-        if (dlTotChanged) DownloadTotalText = newDlTotal;
-        if (ulTotChanged) UploadTotalText = newUlTotal;
-        if (durChanged) DurationText = newDuration;
+        long dlSpdKey = (long)downSpeed;
+        if (dlSpdKey != _lastFormattedDlSpeed)
+        {
+            _lastFormattedDlSpeed = dlSpdKey;
+            string newDlSpeed = FormatSpeed(downSpeed);
+            if (DownloadSpeedText != newDlSpeed)
+            {
+                DownloadSpeedText = newDlSpeed;
+                _dirtyProps |= DirtyProps.DlSpeed;
+                anyChanged = true;
+            }
+        }
 
-        bool anyChanged = activeChanged || dlSpdChanged || ulSpdChanged || dlTotChanged || ulTotChanged || durChanged;
+        long ulSpdKey = (long)upSpeed;
+        if (ulSpdKey != _lastFormattedUlSpeed)
+        {
+            _lastFormattedUlSpeed = ulSpdKey;
+            string newUlSpeed = FormatSpeed(upSpeed);
+            if (UploadSpeedText != newUlSpeed)
+            {
+                UploadSpeedText = newUlSpeed;
+                _dirtyProps |= DirtyProps.UlSpeed;
+                anyChanged = true;
+            }
+        }
+
+        if (download != _lastFormattedDlTotal)
+        {
+            _lastFormattedDlTotal = download;
+            string newDlTotal = FormatSize(download);
+            if (DownloadTotalText != newDlTotal)
+            {
+                DownloadTotalText = newDlTotal;
+                _dirtyProps |= DirtyProps.DlTotal;
+                anyChanged = true;
+            }
+        }
+
+        if (upload != _lastFormattedUlTotal)
+        {
+            _lastFormattedUlTotal = upload;
+            string newUlTotal = FormatSize(upload);
+            if (UploadTotalText != newUlTotal)
+            {
+                UploadTotalText = newUlTotal;
+                _dirtyProps |= DirtyProps.UlTotal;
+                anyChanged = true;
+            }
+        }
+
+        if (durSec != _lastFormattedDurationSec)
+        {
+            _lastFormattedDurationSec = durSec;
+            string newDuration = FormatDurationSeconds(durSec);
+            if (DurationText != newDuration)
+            {
+                DurationText = newDuration;
+                _dirtyProps |= DirtyProps.Duration;
+                anyChanged = true;
+            }
+        }
+
         if (anyChanged)
-        {
-            RebuildSearchTarget();
-            _hasPendingUiNotification = true;
-        }
+            _searchTargetDirty = true;
 
-        if (notifyUi && _hasPendingUiNotification)
-        {
+        if (notifyUi && _dirtyProps != DirtyProps.None)
             FlushUiNotifications();
-        }
     }
 
     public void FlushUiNotifications()
     {
-        if (!_hasPendingUiNotification) return;
-        _hasPendingUiNotification = false;
-        OnPropertyChanged(nameof(IsActive));
-        OnPropertyChanged(nameof(ForegroundBrush));
-        OnPropertyChanged(nameof(DownloadSpeedText));
-        OnPropertyChanged(nameof(UploadSpeedText));
-        OnPropertyChanged(nameof(DownloadTotalText));
-        OnPropertyChanged(nameof(UploadTotalText));
-        OnPropertyChanged(nameof(DurationText));
+        var props = _dirtyProps;
+        if (props == DirtyProps.None) return;
+        _dirtyProps = DirtyProps.None;
+
+        if (props.HasFlag(DirtyProps.ActiveState))
+        {
+            OnPropertyChanged(nameof(IsActive));
+            OnPropertyChanged(nameof(ForegroundBrush));
+        }
+        if (props.HasFlag(DirtyProps.DlSpeed)) OnPropertyChanged(nameof(DownloadSpeedText));
+        if (props.HasFlag(DirtyProps.UlSpeed)) OnPropertyChanged(nameof(UploadSpeedText));
+        if (props.HasFlag(DirtyProps.DlTotal)) OnPropertyChanged(nameof(DownloadTotalText));
+        if (props.HasFlag(DirtyProps.UlTotal)) OnPropertyChanged(nameof(UploadTotalText));
+        if (props.HasFlag(DirtyProps.Duration)) OnPropertyChanged(nameof(DurationText));
     }
 
     private void RebuildSearchTarget()
     {
         var m = Metadata ?? new ConnectionMetadata();
-        SearchTarget = string.Join(' ',
+        _searchTarget = string.Join(' ',
             HostDisplay, RuleDisplay, ChainsDisplay,
             DownloadSpeedText, UploadSpeedText, DownloadTotalText, UploadTotalText, DurationText,
             NetworkTypeDisplay, m.Type, ProcessDisplay, m.ProcessPath,
@@ -662,24 +754,27 @@ public partial class ConnectionItem : ObservableObject
     }
 
     private static string FormatDuration(TimeSpan span)
+        => FormatDurationSeconds(Math.Max(0, (int)span.TotalSeconds));
+
+    private static string FormatDurationSeconds(int totalSeconds)
     {
-        if (span.TotalHours >= 1) return $"{(int)span.TotalHours}h {span.Minutes}m";
-        if (span.TotalMinutes >= 1) return $"{span.Minutes}m {span.Seconds}s";
-        return $"{Math.Max(0, (int)span.TotalSeconds)}s";
+        if (totalSeconds >= 3600) return $"{totalSeconds / 3600}h {(totalSeconds % 3600) / 60}m";
+        if (totalSeconds >= 60) return $"{totalSeconds / 60}m {totalSeconds % 60}s";
+        return $"{totalSeconds}s";
     }
 }
 
-public sealed class NodeItem : ObservableObject
+public sealed class NodeItem(int index, string name, bool isSelected = true) : ObservableObject
 {
     private static readonly SolidColorBrush SelectedCardBg = new(Color.FromArgb(255, 0x1C, 0x33, 0x47));
     private static readonly SolidColorBrush NormalCardBg = new(Color.FromArgb(255, 0x25, 0x25, 0x26));
     private static readonly SolidColorBrush SelectedCardBorder = new(Color.FromArgb(255, 0x0E, 0x63, 0x9C));
     private static readonly SolidColorBrush NormalCardBorder = new(Color.FromArgb(255, 0x3F, 0x3F, 0x46));
 
-    public int Index { get; }
-    public string Name { get; }
+    public int Index { get; } = index;
+    public string Name { get; } = name;
 
-    private bool _isSelected = true;
+    private bool _isSelected = isSelected;
     public bool IsSelected
     {
         get => _isSelected;
@@ -703,13 +798,6 @@ public sealed class NodeItem : ObservableObject
     public Brush CardBorderBrush => IsSelected ? SelectedCardBorder : NormalCardBorder;
     public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Name);
     public Microsoft.UI.Xaml.Visibility FlagVisibility => FlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
-
-    public NodeItem(int index, string name, bool isSelected = true)
-    {
-        Index = index;
-        Name = name;
-        _isSelected = isSelected;
-    }
 }
 
 public partial class RouterProxyGroupItem : ObservableObject
@@ -718,8 +806,8 @@ public partial class RouterProxyGroupItem : ObservableObject
     public string DisplayIcon { get; set; } = "";
     public string DisplayTitle { get; set; } = "";
     public string GroupType { get; set; } = "";
-    public List<string> AllNodes { get; set; } = new();
-    [ObservableProperty] private string _currentNode = "";
+    public List<string> AllNodes { get; set; } = [];
+    [ObservableProperty] public partial string CurrentNode { get; set; } = "";
 
     public string? FlagCode => TryExtractFlagCode(DisplayIcon);
 
@@ -780,16 +868,10 @@ public partial class RouterProxyGroupItem : ObservableObject
     }
 }
 
-public partial class LogLineItem : ObservableObject
+public partial class LogLineItem(string baseText) : ObservableObject
 {
-    public string BaseText { get; }
-    [ObservableProperty] private string _text;
-
-    public LogLineItem(string baseText)
-    {
-        BaseText = baseText;
-        _text = baseText;
-    }
+    public string BaseText { get; } = baseText;
+    [ObservableProperty] public partial string Text { get; set; } = baseText;
 }
 
 public sealed class ResultTabItem : ObservableObject
@@ -885,7 +967,7 @@ public sealed class ResultTabItem : ObservableObject
     public bool IsDefaultEmpty { get; set; }
     public bool IsSaved { get; set; }
     [JsonIgnore] public bool IsRunning { get; set; }
-    public ObservableCollection<MeasureResult> Results { get; set; } = new();
+    public ObservableCollection<MeasureResult> Results { get; set; } = [];
 }
 
 public sealed class SavedResultFile
@@ -897,7 +979,7 @@ public sealed class SavedResultFile
     public string TargetUrl { get; set; } = "";
     public string Summary { get; set; } = "";
     public string SavedAt { get; set; } = "";
-    public List<MeasureResult> Results { get; set; } = new();
+    public List<MeasureResult> Results { get; set; } = [];
 }
 
 public sealed class SavedTabState
@@ -917,7 +999,7 @@ public sealed class SavedTabState
     public DateTime CreatedAt { get; set; } = DateTime.Now;
     public bool IsDefaultEmpty { get; set; }
     public bool IsSaved { get; set; }
-    public List<MeasureResult> Results { get; set; } = new();
+    public List<MeasureResult> Results { get; set; } = [];
 }
 
 public sealed class TabsSessionData
@@ -925,7 +1007,7 @@ public sealed class TabsSessionData
     public string? ActiveTabId { get; set; }
     public string? RightActiveTabId { get; set; }
     public bool IsSplitView { get; set; }
-    public List<SavedTabState> Tabs { get; set; } = new();
+    public List<SavedTabState> Tabs { get; set; } = [];
 }
 
 public sealed class TelegramConfig

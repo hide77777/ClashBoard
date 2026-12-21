@@ -86,11 +86,39 @@ public static partial class DarkWindowHelper
         });
     }
 
-    /// <summary>独立ウィンドウにダークタイトルバーと初期サイズをまとめて適用する</summary>
-    public static void InitializeDarkWindow(Window window, FrameworkElement rootContent, double width, double height)
+    /// <summary>独立ウィンドウにダークタイトルバーと初期サイズ・表示位置をまとめて適用する</summary>
+    public static void InitializeDarkWindow(Window window, FrameworkElement rootContent, double width, double height, Window? ownerWindow = null)
     {
         AttachDarkChromeAndPreventFlash(window, rootContent);
         RestoreBoundsIfValid(window, width, height, null, null, false);
+        if (ownerWindow is not null)
+        {
+            CenterWindowOnOwner(window, ownerWindow, (int)Math.Round(width), (int)Math.Round(height));
+        }
+    }
+
+    /// <summary>子ウィンドウを親ウィンドウの中央（作業領域内に収まる範囲）へ配置する</summary>
+    public static void CenterWindowOnOwner(Window window, Window ownerWindow, int? overrideWidth = null, int? overrideHeight = null)
+    {
+        var childAppWin = GetAppWindow(window);
+        var ownerAppWin = GetAppWindow(ownerWindow);
+        if (childAppWin is null || ownerAppWin is null) return;
+
+        int childW = overrideWidth ?? childAppWin.Size.Width;
+        int childH = overrideHeight ?? childAppWin.Size.Height;
+        var ownerPos = ownerAppWin.Position;
+        var ownerSize = ownerAppWin.Size;
+
+        int x = ownerPos.X + (ownerSize.Width - childW) / 2;
+        int y = ownerPos.Y + (ownerSize.Height - childH) / 2;
+
+        var workArea = DisplayArea.GetFromWindowId(ownerAppWin.Id, DisplayAreaFallback.Primary).WorkArea;
+        int maxX = Math.Max(workArea.X, workArea.X + workArea.Width - childW);
+        int maxY = Math.Max(workArea.Y, workArea.Y + workArea.Height - childH);
+        x = Math.Clamp(x, workArea.X, maxX);
+        y = Math.Clamp(y, workArea.Y, maxY);
+
+        childAppWin.Move(new PointInt32(x, y));
     }
 
     public static AppWindow? GetAppWindow(Window window)

@@ -1,0 +1,9 @@
+root = true
+
+[*.cs]
+# WinUI / XAML イベントハンドラの未使用引数 (sender, e) はシグネチャ上削除不可のため無効化
+dotnet_diagnostic.IDE0060.severity = none
+
+# 既存の Helpers / Services 配下の名前空間構成を維持するため無効化
+dotnet_diagnostic.IDE0130.severity = none
+

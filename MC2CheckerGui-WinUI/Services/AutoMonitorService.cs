@@ -41,16 +41,16 @@ public sealed class AutoMonitorService : IDisposable
 
     // パッシブ監視用の直近トラフィック履歴 (グループ名 -> サンプル列)
     private sealed record TrafficSample(DateTime Utc, double DlBps, double UlBps, int ConnCount);
-    private readonly Dictionary<string, List<TrafficSample>> _trafficHistory = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, long> _prevConnBytes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, DateTime> _stallStartUtc = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTime> _dropStartUtc = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTime> _passiveTriggerCooldown = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, List<string>> _standbyPools = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<TrafficSample>> _trafficHistory = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, long> _prevConnBytes = [with(StringComparer.Ordinal)];
+    private readonly Dictionary<string, DateTime> _stallStartUtc = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, DateTime> _dropStartUtc = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, DateTime> _passiveTriggerCooldown = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly Dictionary<string, List<string>> _standbyPools = [with(StringComparer.OrdinalIgnoreCase)];
 
-    public ObservableCollection<AutoMonitorGroupStatus> GroupStatuses { get; } = new();
-    public ObservableCollection<AutoMonitorEventEntry> Events { get; } = new();
-    public ObservableCollection<string> Logs { get; } = new();
+    public ObservableCollection<AutoMonitorGroupStatus> GroupStatuses { get; } = [];
+    public ObservableCollection<AutoMonitorEventEntry> Events { get; } = [];
+    public ObservableCollection<string> Logs { get; } = [];
 
     public bool IsRunning => _isRunning;
     public bool IsPausedForSpeedTest
@@ -276,7 +276,7 @@ public sealed class AutoMonitorService : IDisposable
 
         List<AutoMonitorGroupStatus> statuses;
         lock (GroupStatuses)
-            statuses = GroupStatuses.ToList();
+            statuses = [.. GroupStatuses];
 
         foreach (var st in statuses)
         {
@@ -291,7 +291,7 @@ public sealed class AutoMonitorService : IDisposable
 
             if (!_trafficHistory.TryGetValue(st.GroupName, out var list))
             {
-                list = new List<TrafficSample>();
+                list = [];
                 _trafficHistory[st.GroupName] = list;
             }
             list.Add(new TrafficSample(nowUtc, dl, ul, cnt));
@@ -654,13 +654,13 @@ public sealed class AutoMonitorService : IDisposable
         _standbyPools[group.GroupName] = nextPool;
         UpdateStandbySummary(statusRow, nextPool);
 
-        var curEval = rankedCandidates.FirstOrDefault(c => string.Equals(c.RouterNode, currentRouterNode, StringComparison.OrdinalIgnoreCase));
-        if (!string.IsNullOrEmpty(curEval.RouterNode))
+        var (RouterNode, LatencyMs, SpeedMbs, Score) = rankedCandidates.FirstOrDefault(c => string.Equals(c.RouterNode, currentRouterNode, StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrEmpty(RouterNode))
         {
             _dispatcher.TryEnqueue(() =>
             {
-                statusRow.LastPingMs = curEval.LatencyMs;
-                statusRow.LastSpeedMbs = curEval.SpeedMbs;
+                statusRow.LastPingMs = LatencyMs;
+                statusRow.LastSpeedMbs = SpeedMbs;
             });
         }
 
@@ -670,19 +670,19 @@ public sealed class AutoMonitorService : IDisposable
             var best = rankedCandidates[0];
             if (string.Equals(best.RouterNode, currentRouterNode, StringComparison.OrdinalIgnoreCase)) return;
 
-            bool isComfort = !string.IsNullOrEmpty(curEval.RouterNode)
-                && curEval.LatencyMs <= cfg.ComfortMaxLatencyMs
-                && curEval.SpeedMbs >= cfg.ComfortMinSpeedMbs;
+            bool isComfort = !string.IsNullOrEmpty(RouterNode)
+                && LatencyMs <= cfg.ComfortMaxLatencyMs
+                && SpeedMbs >= cfg.ComfortMinSpeedMbs;
 
             if (isComfort) return;
 
-            bool isBetterSpeed = !string.IsNullOrEmpty(curEval.RouterNode)
-                ? (best.SpeedMbs >= curEval.SpeedMbs * 1.3 && best.SpeedMbs >= curEval.SpeedMbs + 2.0)
+            bool isBetterSpeed = !string.IsNullOrEmpty(RouterNode)
+                ? (best.SpeedMbs >= SpeedMbs * 1.3 && best.SpeedMbs >= SpeedMbs + 2.0)
                 : best.SpeedMbs >= cfg.ComfortMinSpeedMbs;
 
-            bool isMuchLowerLatency = !string.IsNullOrEmpty(curEval.RouterNode)
-                && (curEval.LatencyMs - best.LatencyMs >= 150)
-                && (best.SpeedMbs >= curEval.SpeedMbs * 0.8);
+            bool isMuchLowerLatency = !string.IsNullOrEmpty(RouterNode)
+                && (LatencyMs - best.LatencyMs >= 150)
+                && (best.SpeedMbs >= SpeedMbs * 0.8);
 
             if (isBetterSpeed || isMuchLowerLatency)
             {
@@ -895,7 +895,7 @@ public sealed class AutoMonitorService : IDisposable
                         StandbyNodesSummary = g.StandbyNodes.Count > 0 ? string.Join(" / ", g.StandbyNodes.Take(2)) : "-",
                         LastCheckedAt = g.LastCheckedAt
                     });
-                    _standbyPools[g.GroupName] = g.StandbyNodes.ToList();
+                    _standbyPools[g.GroupName] = [.. g.StandbyNodes];
                 }
                 foreach (var ev in snap.Events.Take(MaxEvents)) Events.Add(ev);
                 foreach (var lg in snap.Logs.Take(MaxLogs)) Logs.Add(lg);
@@ -911,19 +911,19 @@ public sealed class AutoMonitorService : IDisposable
             _snapshot.SavedAtUtc = DateTime.UtcNow;
             lock (GroupStatuses)
             {
-                _snapshot.Groups = GroupStatuses.Select(g => new CachedGroupSnapshot
+                _snapshot.Groups = [.. GroupStatuses.Select(g => new CachedGroupSnapshot
                 {
                     GroupName = g.GroupName,
                     CurrentNode = g.CurrentNode,
                     HealthState = g.HealthState,
                     LastPingMs = g.LastPingMs,
                     LastSpeedMbs = g.LastSpeedMbs,
-                    StandbyNodes = _standbyPools.GetValueOrDefault(g.GroupName, new List<string>()),
+                    StandbyNodes = _standbyPools.GetValueOrDefault(g.GroupName, []),
                     LastCheckedAt = g.LastCheckedAt
-                }).ToList();
+                })];
             }
-            _snapshot.Events = Events.Take(MaxEvents).ToList();
-            _snapshot.Logs = Logs.Take(MaxLogs).ToList();
+            _snapshot.Events = [.. Events.Take(MaxEvents)];
+            _snapshot.Logs = [.. Logs.Take(MaxLogs)];
 
             string json = JsonSerializer.Serialize(_snapshot, AppJsonContext.Default.AutoMonitorSnapshot);
             File.WriteAllText(AppPaths.AutoMonitorStateFile, json, Utf8NoBom);

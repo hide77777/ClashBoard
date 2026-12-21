@@ -155,7 +155,7 @@ public sealed class YouTubeWebViewSession(Window ownerWindow) : IYouTubeWebViewS
     private YouTubeCapturedRequest? _bestFallbackGet;
     private YouTubeCapturedRequest? _bestSabrPost;
     private CapturedPostMeta? _latestPostMeta;
-    private readonly object _captureLock = new();
+    private readonly Lock _captureLock = new();
 
     private Task<T> RunOnUiAsync<T>(Func<Task<T>> action, CancellationToken ct)
     {

@@ -427,6 +427,9 @@
 
                                         <!-- 行2: ノードグループ一覧 -->
                                         <ListView x:Name="RouterGroupsListView" Grid.Row="2" ItemsSource="{Binding RouterGroups}" SelectionMode="None" Padding="0,0,4,0">
+                                            <ListView.ItemContainerTransitions>
+                                                <TransitionCollection />
+                                            </ListView.ItemContainerTransitions>
                                             <ListView.ItemContainerStyle>
                                                 <Style TargetType="ListViewItem">
                                                     <Setter Property="Padding" Value="0,3" />

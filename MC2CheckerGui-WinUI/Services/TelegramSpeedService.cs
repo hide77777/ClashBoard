@@ -36,7 +36,7 @@ public sealed partial class TelegramSpeedService
 
     private sealed class BurstSpeedTracker
     {
-        private readonly object _lock = new();
+        private readonly Lock _lock = new();
         private readonly Queue<(double Sec, long Bytes)> _window = new();
         private long _startTicks;
         private long _totalBytes;
@@ -70,11 +70,11 @@ public sealed partial class TelegramSpeedService
 
                 if (_window.Count >= 2)
                 {
-                    var oldest = _window.Peek();
-                    double dt = elapsed - oldest.Sec;
+                    var (Sec, Bytes) = _window.Peek();
+                    double dt = elapsed - Sec;
                     if (dt >= 0.35)
                     {
-                        double winMbs = ((total - oldest.Bytes) / 1048576.0) / dt;
+                        double winMbs = ((total - Bytes) / 1048576.0) / dt;
                         if (winMbs > _peakMbs) _peakMbs = winMbs;
                     }
                 }
@@ -366,7 +366,7 @@ public sealed partial class TelegramSpeedService
                     break;
             }
 
-            string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+            string headerText = Encoding.ASCII.GetString([.. headerBytes]);
             string statusLine = headerText.Split("\r\n", 2)[0];
             if (!statusLine.Contains(" 200", StringComparison.Ordinal))
                 throw new InvalidOperationException($"HTTP CONNECT failed: {statusLine}");

@@ -40,69 +40,69 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private MihomoReleaseInfo? _latestMihomoRelease;
     private bool _suppressIpModeReload;
     private Dictionary<string, string>? _deferredTestGroupRestoreNodes;
-    private readonly HashSet<string> _deferredTestGroupReassigned = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _deferredTestGroupReassigned = [with(StringComparer.OrdinalIgnoreCase)];
 
     public bool IsLoadingRouterGroups { get; private set; }
     public RouterApiService RouterService => _routerService;
     public AppSettings Settings { get; }
     public LocalizationService Loc => LocalizationService.Instance;
 
-    public ObservableCollection<SubscriptionProfile> Profiles { get; } = new();
-    public ObservableCollection<NodeItem> AllNodes { get; } = new();
-    public ObservableCollection<NodeItem> FilteredNodes { get; } = new();
-    public ObservableCollection<RouterProxyGroupItem> RouterGroups { get; } = new();
-    public ObservableCollection<ResultTabItem> LeftTabs { get; } = new();
-    public ObservableCollection<ResultTabItem> RightTabs { get; } = new();
-    public ObservableCollection<MeasureResult> LeftVisibleResults { get; } = new();
-    public ObservableCollection<MeasureResult> RightVisibleResults { get; } = new();
-    public ObservableCollection<LogLineItem> LogLines { get; } = new();
+    public ObservableCollection<SubscriptionProfile> Profiles { get; } = [];
+    public ObservableCollection<NodeItem> AllNodes { get; } = [];
+    public ObservableCollection<NodeItem> FilteredNodes { get; } = [];
+    public ObservableCollection<RouterProxyGroupItem> RouterGroups { get; } = [];
+    public ObservableCollection<ResultTabItem> LeftTabs { get; } = [];
+    public ObservableCollection<ResultTabItem> RightTabs { get; } = [];
+    public ObservableCollection<MeasureResult> LeftVisibleResults { get; } = [];
+    public ObservableCollection<MeasureResult> RightVisibleResults { get; } = [];
+    public ObservableCollection<LogLineItem> LogLines { get; } = [];
 
     public IReadOnlyList<TestModeOption> TestModes => TestModeOption.All;
     public int[] UpdateIntervalOptions { get; } = [100, 200, 500, 1000];
     public int[] ConcurrencyOptions { get; } = [8, 12, 16, 24, 32, 48];
 
-    [ObservableProperty] private SubscriptionProfile? _activeProfile;
-    [ObservableProperty] private string _subUrlInput = "";
-    [ObservableProperty] private TestModeOption _selectedTestMode = TestModeOption.All[0];
-    [ObservableProperty] private string _targetUrlInput = TestModeOption.All[0].DefaultUrl;
+    [ObservableProperty] public partial SubscriptionProfile? ActiveProfile { get; set; }
+    [ObservableProperty] public partial string SubUrlInput { get; set; } = "";
+    [ObservableProperty] public partial TestModeOption SelectedTestMode { get; set; } = TestModeOption.All[0];
+    [ObservableProperty] public partial string TargetUrlInput { get; set; } = TestModeOption.All[0].DefaultUrl;
 
-    [ObservableProperty] private string _nodeFilterText = "";
-    [ObservableProperty] private string _nodeExcludeText = "×2 ipv6";
-    [ObservableProperty] private bool _showSelectedNodesOnly;
-    [ObservableProperty] private bool _showIpv4BadgeOnly;
-    [ObservableProperty] private bool _showIpv6BadgeOnly;
-    [ObservableProperty] private string _selectedCountText = "";
+    [ObservableProperty] public partial string NodeFilterText { get; set; } = "";
+    [ObservableProperty] public partial string NodeExcludeText { get; set; } = "×2 ipv6";
+    [ObservableProperty] public partial bool ShowSelectedNodesOnly { get; set; }
+    [ObservableProperty] public partial bool ShowIpv4BadgeOnly { get; set; }
+    [ObservableProperty] public partial bool ShowIpv6BadgeOnly { get; set; }
+    [ObservableProperty] public partial string SelectedCountText { get; set; } = "";
 
-    [ObservableProperty] private string _routerApiUrl = "http://192.168.50.1:9990";
-    [ObservableProperty] private string _routerSecret = "";
-    [ObservableProperty] private string _routerStatusText = "";
+    [ObservableProperty] public partial string RouterApiUrl { get; set; } = "http://192.168.50.1:9990";
+    [ObservableProperty] public partial string RouterSecret { get; set; } = "";
+    [ObservableProperty] public partial string RouterStatusText { get; set; } = "";
 
-    [ObservableProperty] private int _uiUpdateIntervalMs = 500;
-    [ObservableProperty] private int _measureTimeoutMs = 5000;
-    [ObservableProperty] private int _yellowThresholdMs = 400;
-    [ObservableProperty] private int _redThresholdMs = 800;
-    [ObservableProperty] private int _parallelConcurrency = 12;
-    [ObservableProperty] private string _measureIpMode = "IPV4";
+    [ObservableProperty] public partial int UiUpdateIntervalMs { get; set; } = 500;
+    [ObservableProperty] public partial int MeasureTimeoutMs { get; set; } = 5000;
+    [ObservableProperty] public partial int YellowThresholdMs { get; set; } = 400;
+    [ObservableProperty] public partial int RedThresholdMs { get; set; } = 800;
+    [ObservableProperty] public partial int ParallelConcurrency { get; set; } = 12;
+    [ObservableProperty] public partial string MeasureIpMode { get; set; } = "IPV4";
 
-    [ObservableProperty] private bool _isBusy;
-    [ObservableProperty] private bool _isRunning;
-    [ObservableProperty] private bool _isMihomoReady;
-    [ObservableProperty] private bool _isSplitView;
-    [ObservableProperty] private ResultTabItem? _activeLeftTab;
-    [ObservableProperty] private ResultTabItem? _activeRightTab;
+    [ObservableProperty] public partial bool IsBusy { get; set; }
+    [ObservableProperty] public partial bool IsRunning { get; set; }
+    [ObservableProperty] public partial bool IsMihomoReady { get; set; }
+    [ObservableProperty] public partial bool IsSplitView { get; set; }
+    [ObservableProperty] public partial ResultTabItem? ActiveLeftTab { get; set; }
+    [ObservableProperty] public partial ResultTabItem? ActiveRightTab { get; set; }
 
-    [ObservableProperty] private string _leftFilterCountText = "";
-    [ObservableProperty] private string _rightFilterCountText = "";
-    [ObservableProperty] private string _leftSortColumn = "";
-    [ObservableProperty] private SortDirectionState _leftSortDirection = SortDirectionState.None;
-    [ObservableProperty] private string _rightSortColumn = "";
-    [ObservableProperty] private SortDirectionState _rightSortDirection = SortDirectionState.None;
+    [ObservableProperty] public partial string LeftFilterCountText { get; set; } = "";
+    [ObservableProperty] public partial string RightFilterCountText { get; set; } = "";
+    [ObservableProperty] public partial string LeftSortColumn { get; set; } = "";
+    [ObservableProperty] public partial SortDirectionState LeftSortDirection { get; set; } = SortDirectionState.None;
+    [ObservableProperty] public partial string RightSortColumn { get; set; } = "";
+    [ObservableProperty] public partial SortDirectionState RightSortDirection { get; set; } = SortDirectionState.None;
 
-    [ObservableProperty] private string _statusBarText = "";
-    [ObservableProperty] private string _statusBarSummaryText = "";
-    [ObservableProperty] private string _mihomoStatusText = "";
-    [ObservableProperty] private bool _hasNewMihomoVersion;
-    [ObservableProperty] private string _selectedLanguage = "ja";
+    [ObservableProperty] public partial string StatusBarText { get; set; } = "";
+    [ObservableProperty] public partial string StatusBarSummaryText { get; set; } = "";
+    [ObservableProperty] public partial string MihomoStatusText { get; set; } = "";
+    [ObservableProperty] public partial bool HasNewMihomoVersion { get; set; }
+    [ObservableProperty] public partial string SelectedLanguage { get; set; } = "ja";
 
     public Func<string, string, Task>? ShowInfoDialogAsync { get; set; }
     public Func<string, string, Task<bool>>? ShowConfirmDialogAsync { get; set; }
@@ -125,7 +125,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         Settings = StorageService.LoadSettings();
 
         Loc.SetLanguage(Settings.Language);
-        _selectedLanguage = Loc.CurrentLanguage;
+        SelectedLanguage = Loc.CurrentLanguage;
 
         LoadFromSettings();
         RestoreStartupLogs();
@@ -146,8 +146,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     Profiles.Add(p);
                 }
                 ActiveProfile = Profiles.FirstOrDefault(p => p.Id == Settings.ActiveProfileId) ?? Profiles[0];
-                if (ActiveProfile is not null)
-                    ActiveProfile.IsSelected = true;
+                ActiveProfile?.IsSelected = true;
             }
 
             SelectedTestMode = TestModeOption.FindByTag(Settings.SelectedTestModeTag);
@@ -431,10 +430,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     r.IsSelected = isSelected;
             }
         }
-        if (ActiveProfile is not null)
-        {
-            ActiveProfile.SelectedNodes = AllNodes.Where(n => n.IsSelected).Select(n => n.Name).ToList();
-        }
+        ActiveProfile?.SelectedNodes = [.. AllNodes.Where(n => n.IsSelected).Select(n => n.Name)];
         if (ShowSelectedNodesOnly)
             ApplyNodeFilterImmediate();
         else
@@ -462,10 +458,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     r.IsSelected = targetSelected;
             }
         }
-        if (ActiveProfile is not null)
-        {
-            ActiveProfile.SelectedNodes = AllNodes.Where(n => n.IsSelected).Select(n => n.Name).ToList();
-        }
+        ActiveProfile?.SelectedNodes = [.. AllNodes.Where(n => n.IsSelected).Select(n => n.Name)];
         if (ShowSelectedNodesOnly)
             ApplyNodeFilterImmediate();
         else
@@ -528,7 +521,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (ActiveProfile is not null)
         {
-            ActiveProfile.SelectedNodes = AllNodes.Where(n => n.IsSelected).Select(n => n.Name).ToList();
+            ActiveProfile.SelectedNodes = [.. AllNodes.Where(n => n.IsSelected).Select(n => n.Name)];
             SaveCurrentSettings();
         }
     }
@@ -940,18 +933,43 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             if (_deferredTestGroupRestoreNodes is { Count: > 0 } restoreMap)
             {
+                bool anyReassigned = false;
                 foreach (var kv in restoreMap)
                 {
                     bool reassigned = _deferredTestGroupReassigned.Contains(kv.Key);
-                    await _routerService.RestoreGroupNodeAsync(RouterApiUrl, RouterSecret, kv.Key, kv.Value);
-                    SyncRouterGroupCurrentNode(kv.Key, kv.Value);
                     if (reassigned)
                     {
-                        if (RouterApiService.IsGroupMatch(kv.Key, "Manual"))
-                            await _routerService.AssignNodeAsync(RouterApiUrl, RouterSecret, kv.Key, kv.Value, ensureMasterUsesManual: true);
-                        await _routerService.CloseGroupConnectionsAsync(RouterApiUrl, RouterSecret, kv.Key);
+                        var res = await _routerService.AssignNodeAsync(
+                            RouterApiUrl,
+                            RouterSecret,
+                            kv.Key,
+                            kv.Value,
+                            ensureMasterUsesManual: RouterApiService.IsGroupMatch(kv.Key, "Manual"));
+                        if (res.Success)
+                        {
+                            anyReassigned = true;
+                            string resolvedNode = string.IsNullOrWhiteSpace(res.ResolvedNode) ? kv.Value : res.ResolvedNode;
+                            SyncRouterGroupCurrentNode(res.ResolvedGroup, resolvedNode);
+                            await _routerService.CloseGroupConnectionsAsync(RouterApiUrl, RouterSecret, res.ResolvedGroup);
+                            AppendLog(Loc.Format("Log_RouterGroupSwitchFmt", res.ResolvedGroup, resolvedNode));
+                        }
+                        else
+                        {
+                            AppendLog(Loc.Format("Status_RouterSwitchFailFmt", kv.Key));
+                        }
                     }
-                    AppendLog(Loc.Format("Log_RouterGroupSwitchFmt", kv.Key, kv.Value));
+                    else
+                    {
+                        await _routerService.RestoreGroupNodeAsync(RouterApiUrl, RouterSecret, kv.Key, kv.Value);
+                        SyncRouterGroupCurrentNode(kv.Key, kv.Value);
+                        AppendLog(Loc.Format("Log_RouterGroupSwitchFmt", kv.Key, kv.Value));
+                    }
+                }
+
+                // 測定中の再割当があった場合は、Main Proxy の連動切替も含めて最新表示に同期する
+                if (anyReassigned)
+                {
+                    await RefreshRouterGroupsAsync();
                 }
             }
             _deferredTestGroupRestoreNodes = null;
@@ -1116,7 +1134,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             preResolvedYtRequest = await YouTubeSpeedService.TryPreResolveStreamAsync(
                 _mihomoService,
-                nodes.Select(n => n.Name).ToList(),
+                (List<string>)[.. nodes.Select(n => n.Name)],
                 targetUrl,
                 MeasureTimeoutMs,
                 ShowYouTubeCookieRefreshDialogAsync,
@@ -2170,8 +2188,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             ActiveLeftTab = LeftTabs.FirstOrDefault(t => t.Id == session.ActiveTabId) ?? LeftTabs[0];
             if (session.IsSplitView || RightTabs.Count > 0)
             {
-                _isSplitView = true;
-                OnPropertyChanged(nameof(IsSplitView));
+                IsSplitView = true;
                 if (RightTabs.Count == 0) RightTabs.Add(CreateDefaultEmptyTab(1));
                 ActiveRightTab = RightTabs.FirstOrDefault(t => t.Id == session.RightActiveTabId) ?? RightTabs[0];
             }
@@ -2191,7 +2208,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             ActiveTabId = ActiveLeftTab?.Id,
             RightActiveTabId = ActiveRightTab?.Id,
             IsSplitView = IsSplitView,
-            Tabs = LeftTabs.Concat(RightTabs).Select(t => new SavedTabState
+            Tabs = [.. LeftTabs.Concat(RightTabs).Select(t => new SavedTabState
             {
                 Id = t.Id,
                 Title = t.Title,
@@ -2208,19 +2225,19 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                 CreatedAt = t.CreatedAt,
                 IsDefaultEmpty = t.IsDefaultEmpty,
                 IsSaved = t.IsSaved,
-                Results = t.Results.ToList()
-            }).ToList()
+                Results = [.. t.Results]
+            })]
         };
         StorageService.SaveTabsSession(data);
     }
 
     public void SaveCurrentSettings()
     {
-        Settings.Profiles = Profiles.ToList();
+        Settings.Profiles = [.. Profiles];
         Settings.ActiveProfileId = ActiveProfile?.Id;
         Settings.RouterApiUrl = RouterApiUrl;
         Settings.RouterSecret = RouterSecret;
-        Settings.RouterGroupNames = RouterGroups.Select(g => g.GroupName).ToList();
+        Settings.RouterGroupNames = [.. RouterGroups.Select(g => g.GroupName)];
         Settings.SelectedTestModeTag = SelectedTestMode.Tag;
         Settings.CustomTargetUrl = TargetUrlInput;
         Settings.NodeFilterText = NodeFilterText;

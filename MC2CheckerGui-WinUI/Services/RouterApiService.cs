@@ -104,7 +104,7 @@ public sealed class RouterApiService : IDisposable
 
     public static List<RouterProxyGroupItem> FilterDisplayGroups(List<RouterProxyGroupItem> allGroups, List<string>? savedGroupNames)
     {
-        var targets = (savedGroupNames is { Count: > 0 } ? savedGroupNames : DefaultDisplayGroupTargets.ToList());
+        var targets = (savedGroupNames is { Count: > 0 } ? savedGroupNames : [.. DefaultDisplayGroupTargets]);
         var selected = new List<RouterProxyGroupItem>();
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -165,7 +165,7 @@ public sealed class RouterApiService : IDisposable
         if (!putResp.IsSuccessStatusCode)
         {
             string errBody = await putResp.Content.ReadAsStringAsync(ct);
-            return new RouterAssignResult(false, putStatus, groupName, candidate, allNodes.Count, allNodes.Take(5).ToList(), errBody);
+            return new RouterAssignResult(false, putStatus, groupName, candidate, allNodes.Count, [.. allNodes.Take(5)], errBody);
         }
 
         // 「Manual」の場合は「Main Proxy」も連動切替
@@ -413,19 +413,7 @@ public sealed class RouterApiService : IDisposable
         {
             foreach (var prop in pObj.EnumerateObject())
             {
-                var v = prop.Value;
-                providerMap[prop.Name] = new RouterRuleProviderInfo
-                {
-                    Name = prop.Name,
-                    Type = v.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "",
-                    VehicleType = v.TryGetProperty("vehicleType", out var vt) ? vt.GetString() ?? "" : "",
-                    Behavior = v.TryGetProperty("behavior", out var bh) ? bh.GetString() ?? "" : "",
-                    Format = v.TryGetProperty("format", out var fm) ? fm.GetString() ?? "" : "",
-                    RuleCount = v.TryGetProperty("ruleCount", out var rc) && rc.ValueKind == JsonValueKind.Number ? rc.GetInt32() : 0,
-                    UpdatedAt = v.TryGetProperty("updatedAt", out var ua) ? ua.GetString() ?? "" : "",
-                    Path = v.TryGetProperty("path", out var pt) ? pt.GetString() ?? "" : "",
-                    Url = v.TryGetProperty("url", out var ul) ? ul.GetString() ?? "" : ""
-                };
+                providerMap[prop.Name] = ParseRuleProviderInfo(prop.Name, prop.Value);
             }
         }
 
@@ -512,6 +500,37 @@ public sealed class RouterApiService : IDisposable
         using var resp = await _client.SendAsync(req, ct);
         return resp.IsSuccessStatusCode;
     }
+
+    public async Task<RouterRuleProviderInfo?> FetchRuleProviderAsync(string baseUrl, string? secret, string providerName, CancellationToken ct = default)
+    {
+        using var providersDoc = await SendGetJsonAsync(baseUrl, "/providers/rules", secret, ct);
+        if (providersDoc is null
+            || !providersDoc.RootElement.TryGetProperty("providers", out var pObj)
+            || pObj.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (var prop in pObj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, providerName, StringComparison.OrdinalIgnoreCase))
+                return ParseRuleProviderInfo(prop.Name, prop.Value);
+        }
+        return null;
+    }
+
+    private static RouterRuleProviderInfo ParseRuleProviderInfo(string name, JsonElement v) => new()
+    {
+        Name = name,
+        Type = v.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "",
+        VehicleType = v.TryGetProperty("vehicleType", out var vt) ? vt.GetString() ?? "" : "",
+        Behavior = v.TryGetProperty("behavior", out var bh) ? bh.GetString() ?? "" : "",
+        Format = v.TryGetProperty("format", out var fm) ? fm.GetString() ?? "" : "",
+        RuleCount = v.TryGetProperty("ruleCount", out var rc) && rc.ValueKind == JsonValueKind.Number ? rc.GetInt32() : 0,
+        UpdatedAt = v.TryGetProperty("updatedAt", out var ua) ? ua.GetString() ?? "" : "",
+        Path = v.TryGetProperty("path", out var pt) ? pt.GetString() ?? "" : "",
+        Url = v.TryGetProperty("url", out var ul) ? ul.GetString() ?? "" : ""
+    };
 
     public async Task<bool> HotReloadConfigAsync(string baseUrl, string? secret, string remoteConfigPath, CancellationToken ct = default)
     {

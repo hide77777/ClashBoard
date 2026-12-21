@@ -526,11 +526,11 @@ public sealed class YouTubeSpeedService
             string finalHost = string.IsNullOrWhiteSpace(fetchRes.FinalHost) ? "googlevideo.com" : fetchRes.FinalHost;
             try
             {
-                var info = await NetworkProbeService.DetectTestedIpInfoAsync(
+                var (IpVersion, IpAddress, Host) = await NetworkProbeService.DetectTestedIpInfoAsync(
                     apiClient, row.Node, ct, false, speedClient, finalHost, measureIpMode, measureTimeoutMs);
-                ipVer = info.IpVersion;
-                ipAddr = info.IpAddress;
-                finalHost = info.Host;
+                ipVer = IpVersion;
+                ipAddr = IpAddress;
+                finalHost = Host;
             }
             catch { }
 
@@ -718,13 +718,13 @@ public sealed class YouTubeSpeedService
                         if (ipAddr == "-" && ipChecks < 3)
                         {
                             ipChecks++;
-                            var info = await NetworkProbeService.DetectTestedIpInfoAsync(
+                            var (IpVersion, IpAddress, Host) = await NetworkProbeService.DetectTestedIpInfoAsync(
                                 apiClient, row.Node, dlCts.Token, false, null, host, measureIpMode, measureTimeoutMs);
-                            if (info.IpAddress != "-")
+                            if (IpAddress != "-")
                             {
-                                ipVer = info.IpVersion;
-                                ipAddr = info.IpAddress;
-                                host = info.Host;
+                                ipVer = IpVersion;
+                                ipAddr = IpAddress;
+                                host = Host;
                             }
                         }
                     }
@@ -747,11 +747,11 @@ public sealed class YouTubeSpeedService
                 double finalSec = swDl.Elapsed.TotalSeconds;
                 if (ipAddr == "-")
                 {
-                    var info = await NetworkProbeService.DetectTestedIpInfoAsync(
+                    var (IpVersion, IpAddress, Host) = await NetworkProbeService.DetectTestedIpInfoAsync(
                         apiClient, row.Node, ct, false, speedClient, host, measureIpMode, measureTimeoutMs);
-                    ipVer = info.IpVersion;
-                    ipAddr = info.IpAddress;
-                    host = info.Host;
+                    ipVer = IpVersion;
+                    ipAddr = IpAddress;
+                    host = Host;
                 }
 
                 if (totalBytes >= 10240 && finalSec > 0.05)
