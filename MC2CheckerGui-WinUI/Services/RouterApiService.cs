@@ -386,7 +386,7 @@ public sealed class RouterApiService : IDisposable
                 }
                 else
                 {
-                    onWarning?.Invoke($"[{matched.GroupName}] DIRECT 切替に失敗しました");
+                    onWarning?.Invoke(LocalizationService.Instance.Format("Log_Router_DirectSwitchFailGrpFmt", matched.GroupName));
                 }
             }
 
@@ -402,7 +402,7 @@ public sealed class RouterApiService : IDisposable
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            onWarning?.Invoke($"DIRECT 一時切替に失敗しました: {ex.Message}");
+            onWarning?.Invoke(LocalizationService.Instance.Format("Log_Router_DirectSwitchFailFmt", ex.Message));
         }
 
         return saved;

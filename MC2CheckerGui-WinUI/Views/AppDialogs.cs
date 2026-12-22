@@ -63,9 +63,22 @@ public static class AppDialogs
         await ShowDialogSerializedAsync(dlg);
     }
 
+    private static bool IsCtrlDown()
+    {
+        var state = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
+        return state.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+    }
+
+    private static bool IsAltDown()
+    {
+        var state = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu);
+        return state.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+    }
+
     public static async Task<bool> ShowConfirmDialogAsync(XamlRoot xamlRoot, string title, string message)
     {
         var (yes, no, _) = LocalizationService.Instance.GetDialogButtons();
+        bool? shortcutChoice = null;
         var dlg = new ContentDialog
         {
             XamlRoot = xamlRoot,
@@ -76,14 +89,31 @@ public static class AppDialogs
             DefaultButton = ContentDialogButton.Primary,
             RequestedTheme = ElementTheme.Dark
         };
+        dlg.PreviewKeyDown += (_, e) =>
+        {
+            if (IsCtrlDown()) return;
+            if (e.Key == VirtualKey.Y)
+            {
+                shortcutChoice = true;
+                e.Handled = true;
+                dlg.Hide();
+            }
+            else if (e.Key == VirtualKey.N)
+            {
+                shortcutChoice = false;
+                e.Handled = true;
+                dlg.Hide();
+            }
+        };
         var res = await ShowDialogSerializedAsync(dlg);
-        return res == ContentDialogResult.Primary;
+        return shortcutChoice ?? (res == ContentDialogResult.Primary);
     }
 
     public static async Task<string?> ShowTextInputDialogAsync(XamlRoot xamlRoot, string title, string prompt)
     {
         var (_, _, cancel) = LocalizationService.Instance.GetDialogButtons();
         var tb = new TextBox { PlaceholderText = prompt };
+        bool cancelledByShortcut = false;
         var dlg = new ContentDialog
         {
             XamlRoot = xamlRoot,
@@ -98,8 +128,17 @@ public static class AppDialogs
             DefaultButton = ContentDialogButton.Primary,
             RequestedTheme = ElementTheme.Dark
         };
+        dlg.PreviewKeyDown += (_, e) =>
+        {
+            if (IsAltDown() && !IsCtrlDown() && e.Key == VirtualKey.C)
+            {
+                cancelledByShortcut = true;
+                e.Handled = true;
+                dlg.Hide();
+            }
+        };
         var res = await ShowDialogSerializedAsync(dlg);
-        return res == ContentDialogResult.Primary ? tb.Text : null;
+        return !cancelledByShortcut && res == ContentDialogResult.Primary ? tb.Text : null;
     }
 
     // §4.4 MC2 グループ追加ダイアログ (440x480)
@@ -233,6 +272,7 @@ public static class AppDialogs
 
         if (!allowNoToAll)
         {
+            TabCloseSaveChoice? shortcutChoice = null;
             var dlg = new ContentDialog
             {
                 XamlRoot = xamlRoot,
@@ -244,7 +284,31 @@ public static class AppDialogs
                 DefaultButton = ContentDialogButton.Primary,
                 RequestedTheme = ElementTheme.Dark
             };
+            dlg.PreviewKeyDown += (_, e) =>
+            {
+                if (IsCtrlDown()) return;
+                if (e.Key == VirtualKey.Y)
+                {
+                    shortcutChoice = TabCloseSaveChoice.Yes;
+                    e.Handled = true;
+                    dlg.Hide();
+                }
+                else if (e.Key == VirtualKey.N)
+                {
+                    shortcutChoice = TabCloseSaveChoice.No;
+                    e.Handled = true;
+                    dlg.Hide();
+                }
+                else if (e.Key is VirtualKey.C or VirtualKey.Escape)
+                {
+                    shortcutChoice = TabCloseSaveChoice.Cancel;
+                    e.Handled = true;
+                    dlg.Hide();
+                }
+            };
             var res = await ShowDialogSerializedAsync(dlg);
+            if (shortcutChoice.HasValue)
+                return shortcutChoice.Value;
             return res switch
             {
                 ContentDialogResult.Primary => TabCloseSaveChoice.Yes,
@@ -292,6 +356,35 @@ public static class AppDialogs
                         Children = { btnYes, btnNo, btnNoAll, btnCancel }
                     }
                 }
+            }
+        };
+        multiDlg.Opened += (_, _) => btnYes.Focus(FocusState.Programmatic);
+        multiDlg.PreviewKeyDown += (_, e) =>
+        {
+            if (IsCtrlDown()) return;
+            if (e.Key == VirtualKey.Y)
+            {
+                choice = TabCloseSaveChoice.Yes;
+                e.Handled = true;
+                multiDlg.Hide();
+            }
+            else if (e.Key == VirtualKey.N)
+            {
+                choice = TabCloseSaveChoice.No;
+                e.Handled = true;
+                multiDlg.Hide();
+            }
+            else if (e.Key == VirtualKey.L)
+            {
+                choice = TabCloseSaveChoice.NoToAll;
+                e.Handled = true;
+                multiDlg.Hide();
+            }
+            else if (e.Key is VirtualKey.C or VirtualKey.Escape)
+            {
+                choice = TabCloseSaveChoice.Cancel;
+                e.Handled = true;
+                multiDlg.Hide();
             }
         };
 
@@ -1170,6 +1263,69 @@ public static class AppDialogs
             ApiId = apiIdBox.Text.Trim(),
             ApiHash = apiHashBox.Text.Trim(),
             Phone = phoneBox.Text.Trim()
+        };
+    }
+
+    // SSH 接続認証情報の初回設定ダイアログ
+    public static async Task<SshConfig?> ShowSshSetupDialogAsync(XamlRoot xamlRoot, SshConfig? initial = null)
+    {
+        var loc = LocalizationService.Instance;
+        var userBox = new TextBox
+        {
+            PlaceholderText = loc.Get("Ssh_UserHint"),
+            Text = initial?.Username ?? ""
+        };
+        var passBox = new PasswordBox
+        {
+            PlaceholderText = loc.Get("Ssh_PasswordHint"),
+            Password = initial?.Password ?? ""
+        };
+        var errText = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromArgb(255, 0xF4, 0x47, 0x47)),
+            FontSize = 12,
+            Visibility = Visibility.Collapsed
+        };
+
+        var dlg = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = loc.Get("Ssh_SetupTitle"),
+            RequestedTheme = ElementTheme.Dark,
+            PrimaryButtonText = loc.Get("Ssh_BtnSave"),
+            CloseButtonText = loc.Get("Tg_BtnCancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            Content = new StackPanel
+            {
+                Width = 400,
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = loc.Get("Ssh_SetupPrompt"), TextWrapping = TextWrapping.Wrap, FontSize = 12 },
+                    new TextBlock { Text = loc.Get("Ssh_UserLabel") }, userBox,
+                    new TextBlock { Text = loc.Get("Ssh_PasswordLabel") }, passBox,
+                    errText
+                }
+            }
+        };
+
+        dlg.PrimaryButtonClick += (_, args) =>
+        {
+            if (string.IsNullOrWhiteSpace(userBox.Text) || string.IsNullOrEmpty(passBox.Password))
+            {
+                errText.Text = loc.Get("Ssh_FillAllFields");
+                errText.Visibility = Visibility.Visible;
+                args.Cancel = true;
+            }
+        };
+
+        var res = await ShowDialogSerializedAsync(dlg);
+        if (res != ContentDialogResult.Primary) return null;
+
+        return new SshConfig
+        {
+            Username = userBox.Text.Trim(),
+            Password = passBox.Password
         };
     }
 

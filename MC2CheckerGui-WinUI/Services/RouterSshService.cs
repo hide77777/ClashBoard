@@ -4,16 +4,17 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using MC2CheckerGui.Core;
+using MC2CheckerGui.Models;
+using MC2CheckerGui.Serialization;
 
 namespace MC2CheckerGui.Services;
 
 public sealed class RouterSshService : IDisposable
 {
-    public const string DefaultSshUser = "hide";
-    public const string DefaultSshPassword = "admin@1234";
     public const string DefaultRemoteYamlPath = "/koolshare/mc3/yaml_bak/Airports.yaml";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -25,6 +26,42 @@ public sealed class RouterSshService : IDisposable
     private Action<string>? _onSynced;
     private Action<string>? _onSyncError;
     private long _lastSyncTick;
+
+    public static SshConfig? LoadSavedConfig()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.SshConfigFile))
+                return null;
+
+            string json = File.ReadAllText(AppPaths.SshConfigFile, Utf8NoBom);
+            var cfg = JsonSerializer.Deserialize(json, AppJsonContext.Indented.SshConfig);
+            if (cfg is null || string.IsNullOrWhiteSpace(cfg.Username) || string.IsNullOrEmpty(cfg.Password))
+                return null;
+
+            return new SshConfig
+            {
+                Username = cfg.Username.Trim(),
+                Password = cfg.Password
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task SaveConfigAsync(SshConfig config, CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(AppPaths.ToolsDir);
+        var normalized = new SshConfig
+        {
+            Username = config.Username.Trim(),
+            Password = config.Password
+        };
+        string json = JsonSerializer.Serialize(normalized, AppJsonContext.Indented.SshConfig);
+        await File.WriteAllTextAsync(AppPaths.SshConfigFile, json, Utf8NoBom, ct);
+    }
 
     public static string ExtractHostFromRouterUrl(string routerApiUrl)
     {
@@ -342,15 +379,19 @@ public sealed class RouterSshService : IDisposable
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunSshWithStdinAsync(string host, string remoteCmd, byte[] stdinBytes, CancellationToken ct)
     {
+        var config = LoadSavedConfig()
+            ?? throw new InvalidOperationException(LocalizationService.Instance.Get("Ssh_ConfigMissing"));
+
         string tempAskPass = Path.Combine(Path.GetTempPath(), $"mc2_askpass_{Guid.NewGuid():N}.cmd");
         try
         {
-            await File.WriteAllTextAsync(tempAskPass, $"@echo off\r\necho {DefaultSshPassword}\r\n", Encoding.ASCII, ct);
+            string escapedPassword = EscapeCmdEchoValue(config.Password);
+            await File.WriteAllTextAsync(tempAskPass, $"@echo off\r\necho {escapedPassword}\r\n", Encoding.ASCII, ct);
 
             var psi = new ProcessStartInfo
             {
                 FileName = "ssh.exe",
-                Arguments = $"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 {DefaultSshUser}@{host} \"{remoteCmd.Replace("\"", "\\\"")}\"",
+                Arguments = $"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 {config.Username}@{host} \"{remoteCmd.Replace("\"", "\\\"")}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
@@ -378,6 +419,19 @@ public sealed class RouterSshService : IDisposable
         {
             try { if (File.Exists(tempAskPass)) File.Delete(tempAskPass); } catch { }
         }
+    }
+
+    private static string EscapeCmdEchoValue(string value)
+    {
+        return value
+            .Replace("^", "^^")
+            .Replace("%", "%%")
+            .Replace("&", "^&")
+            .Replace("|", "^|")
+            .Replace("<", "^<")
+            .Replace(">", "^>")
+            .Replace("(", "^(")
+            .Replace(")", "^)");
     }
 
     private static string EscapeShellSingleQuote(string s) => s.Replace("'", "'\\''");

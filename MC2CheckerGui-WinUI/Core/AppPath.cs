@@ -18,6 +18,7 @@ public static class AppPaths
     public static string MonitorMihomoExe => Path.Combine(MonitorRuntimeCacheDir, "mihomo_monitor.exe");
     public static string RemoteEditDir => Path.Combine(ToolsDir, "remote_edit");
     public static string ToolsMetaFile => Path.Combine(ToolsDir, "tools_meta.json");
+    public static string SshConfigFile => Path.Combine(ToolsDir, "ssh_config.json");
     public static string TgConfigFile => Path.Combine(ToolsDir, "tg_config.json");
     public static string TgSessionFile => Path.Combine(ToolsDir, "tg_session.dat");
     public static string YouTubeCookiesFile => Path.Combine(ToolsDir, "youtube_cookies.txt");

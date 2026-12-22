@@ -251,7 +251,7 @@ public sealed class YouTubeSpeedService
                 Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.YouTubeCookiesFile)!);
                 File.Copy(AppPaths.YouTubeCookiesBackupFile, AppPaths.YouTubeCookiesFile, overwrite: true);
                 restoredBeforeRetry = true;
-                log("[Cookie] tools\\youtube_cookies.txt が見つからないため tools\\bak\\youtube_cookies.txt から復元しました");
+                log(LocalizationService.Instance.Get("Log_Yt_CookieRestored"));
             }
             catch { }
         }
@@ -261,7 +261,7 @@ public sealed class YouTubeSpeedService
             var cookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
             if (cookies.Count > 0)
             {
-                log($"[Cookie] Bot判定検出 -> youtube_cookies.txt ({cookies.Count}件) で再試行します...");
+                log(LocalizationService.Instance.Format("Log_Yt_CookieRetryFmt", cookies.Count));
                 res = await executeAsync(cookies);
                 if (isSuccess(res) || !IsCookieRetryableError(getError(res)))
                     return res;
@@ -281,7 +281,7 @@ public sealed class YouTubeSpeedService
                     var bakCookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
                     if (bakCookies.Count > 0)
                     {
-                        log("[Cookie] 制限が継続 -> バックアップ Cookie で置き換えて再試行します...");
+                        log(LocalizationService.Instance.Get("Log_Yt_CookieRetryBak"));
                         res = await executeAsync(bakCookies);
                         if (isSuccess(res) || !IsCookieRetryableError(getError(res)))
                             return res;
@@ -295,13 +295,13 @@ public sealed class YouTubeSpeedService
         if (!cookieSessionState.RefreshedInSession && refreshCookiesAsync is not null)
         {
             cookieSessionState.RefreshedInSession = true;
-            log($"[Cookie] WebView2 で最新 YouTube Cookie の自動更新を試行します... (前回: {getError(res)})");
+            log(LocalizationService.Instance.Format("Log_Yt_CookieAutoRefreshFmt", getError(res)));
             if (await refreshCookiesAsync())
             {
                 var freshCookies = LoadNetscapeCookies(AppPaths.YouTubeCookiesFile);
                 if (freshCookies.Count > 0)
                 {
-                    log($"[Cookie] 更新した youtube_cookies.txt ({freshCookies.Count}件) で再試行します...");
+                    log(LocalizationService.Instance.Format("Log_Yt_CookieRetryFreshFmt", freshCookies.Count));
                     res = await executeAsync(freshCookies);
                 }
             }
@@ -350,15 +350,15 @@ public sealed class YouTubeSpeedService
                                 var manifest = await yt.Videos.Streams.GetManifestAsync(videoId.Value, cts.Token);
                                 var streamInfo = SelectBestSpeedTestStream(manifest);
                                 if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
-                                    return (Ok: false, Url: "", Container: "", Error: "再生可能なストリームが見つかりませんでした");
+                                    return (Ok: false, Url: "", Container: "", Error: LocalizationService.Instance.Get("Log_Yt_NoStream"));
                                 if (streamInfo.Url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase))
-                                    return (Ok: false, Url: "", Container: "", Error: "HLS(m3u8) 形式のため個別計測へ切替");
+                                    return (Ok: false, Url: "", Container: "", Error: LocalizationService.Instance.Get("Log_Yt_HlsFallback"));
                                 return (Ok: true, Url: streamInfo.Url, Container: streamInfo.Container.Name, Error: "");
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                             catch (OperationCanceledException)
                             {
-                                return (Ok: false, Url: "", Container: "", Error: "ストリーム URL 解決タイムアウト");
+                                return (Ok: false, Url: "", Container: "", Error: LocalizationService.Instance.Get("Log_Yt_ResolveTimeout"));
                             }
                             catch (Exception ex)
                             {
@@ -374,7 +374,7 @@ public sealed class YouTubeSpeedService
 
                 if (resolved.Ok)
                 {
-                    log($"[事前解析] 直リンク取得成功 ({node} / {resolved.Container})");
+                    log(LocalizationService.Instance.Format("Log_Yt_PreResolveOkFmt", node, resolved.Container));
                     return new YouTubeCapturedRequest(resolved.Url, "GET", null, null, null, 0);
                 }
 
@@ -384,26 +384,26 @@ public sealed class YouTubeSpeedService
 
                 if (resolved.Error.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase))
                 {
-                    log($"[事前解析] フォーマット取得不可のため中断: {resolved.Error}");
+                    log(LocalizationService.Instance.Format("Log_Yt_PreResolveAbortFmt", resolved.Error));
                     break;
                 }
             }
 
             if (webViewSession is not null)
             {
-                log($"[事前解析] WebView2 経由でストリーム取得を試行します ({node})...");
+                log(LocalizationService.Instance.Format("Log_Yt_PreResolveWvTryFmt", node));
                 var captured = await webViewSession.CaptureStreamRequestAsync(videoUrl!.Trim(), ct);
                 if (captured is not null && !string.IsNullOrWhiteSpace(captured.Url))
                 {
                     string kind = captured.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
                         ? $"SABR POST / {captured.ObservedBytes / 1024}KB"
                         : "GET";
-                    log($"[事前解析] WebView2 ストリーム取得成功 ({node} / {kind})");
+                    log(LocalizationService.Instance.Format("Log_Yt_PreResolveWvOkFmt", node, kind));
                     return captured;
                 }
             }
 
-            log($"[事前解析] {node}: ストリーム取得失敗");
+            log(LocalizationService.Instance.Format("Log_Yt_PreResolveFailFmt", node));
         }
         return null;
     }

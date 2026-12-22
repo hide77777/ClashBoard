@@ -12,6 +12,7 @@ namespace MC2CheckerGui.Serialization;
 [JsonSerializable(typeof(SavedResultFile))]
 [JsonSerializable(typeof(ConnectionsResponse))]
 [JsonSerializable(typeof(TelegramConfig))]
+[JsonSerializable(typeof(SshConfig))]
 [JsonSerializable(typeof(ToolMetadata))]
 [JsonSerializable(typeof(ProxySwitchPayload))]
 [JsonSerializable(typeof(AutoMonitorConfig))]

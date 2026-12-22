@@ -1005,6 +1005,22 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task<bool> EnsureSshConfigAsync()
+    {
+        if (RouterSshService.LoadSavedConfig() is not null)
+            return true;
+
+        if (RootGrid.XamlRoot is null)
+            return false;
+
+        var config = await AppDialogs.ShowSshSetupDialogAsync(RootGrid.XamlRoot);
+        if (config is null)
+            return false;
+
+        await RouterSshService.SaveConfigAsync(config);
+        return true;
+    }
+
     private async void OnEditRouterYamlClick(object sender, RoutedEventArgs e)
     {
         var loc = ViewModel.Loc;
@@ -1017,6 +1033,9 @@ public sealed partial class MainWindow : Window
 
         try
         {
+            if (!await EnsureSshConfigAsync())
+                return;
+
             ViewModel.RouterStatusText = loc.Get("Status_RouterSshFetching");
             await _sshService.OpenRemoteFileInDefaultEditorAsync(
                 ViewModel.RouterApiUrl,
@@ -1077,6 +1096,9 @@ public sealed partial class MainWindow : Window
 
         try
         {
+            if (!await EnsureSshConfigAsync())
+                return;
+
             ViewModel.RouterStatusText = loc.Get("Status_RouterMc2Restarting");
             await _sshService.RestartMagicCatling2Async(ViewModel.RouterApiUrl);
             ViewModel.RouterStatusText = loc.Get("Status_RouterMc2Restarted");
@@ -1947,9 +1969,16 @@ public sealed partial class MainWindow : Window
 
         // 水色: 開始・切替・タグ
         ("測定開始", LogInfoBlueBrush, true),
+        ("Started", LogInfoBlueBrush, true),
+        ("开始测试", LogInfoBlueBrush, true),
         ("グループ切替", LogInfoBlueBrush, false),
+        ("Group switched", LogInfoBlueBrush, false),
+        ("策略组切换", LogInfoBlueBrush, false),
         ("[事前解析]", LogInfoBlueBrush, false),
+        ("[Pre-resolve]", LogInfoBlueBrush, false),
+        ("[预解析]", LogInfoBlueBrush, false),
         ("[Cookie]", LogInfoBlueBrush, false),
+        ("[SSH]", LogInfoBlueBrush, false),
 
         // 黄: 警告・関連語
         ("警告", LogWarnYellowBrush, true),
@@ -1958,26 +1987,75 @@ public sealed partial class MainWindow : Window
         ("WARN", LogWarnYellowBrush, true),
         ("注意", LogWarnYellowBrush, true),
         ("Bot判定", LogWarnYellowBrush, false),
+        ("Bot check", LogWarnYellowBrush, false),
+        ("人机验证", LogWarnYellowBrush, false),
         ("データ不足", LogWarnYellowBrush, false),
         ("タイムアウト", LogWarnYellowBrush, false),
         ("Timeout", LogWarnYellowBrush, false),
         ("timeout", LogWarnYellowBrush, false),
+        ("超时", LogWarnYellowBrush, false),
         ("キャンセル", LogWarnYellowBrush, false),
+        ("Cancelled", LogWarnYellowBrush, false),
+        ("Canceled", LogWarnYellowBrush, false),
+        ("已取消", LogWarnYellowBrush, false),
         ("中止", LogWarnYellowBrush, false),
+        ("Aborted", LogWarnYellowBrush, false),
         ("失敗", LogWarnYellowBrush, false),
+        ("Failed", LogWarnYellowBrush, false),
         ("失败", LogWarnYellowBrush, false),
     ];
+
+    private sealed class LogTextSubscription
+    {
+        public required LogLineItem Item { get; init; }
+        public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
+    }
+
+    private readonly Dictionary<TextBlock, LogTextSubscription> _logTextSubscriptions = [];
 
     private void OnLogLineTextBlockLoaded(object sender, RoutedEventArgs e)
     {
         if (sender is TextBlock tb)
-            PopulateLogTextBlock(tb, (tb.DataContext as LogLineItem)?.Text);
+            AttachLogTextSubscription(tb, tb.DataContext as LogLineItem);
+    }
+
+    private void OnLogLineTextBlockUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBlock tb)
+            DetachLogTextSubscription(tb);
     }
 
     private void OnLogLineTextBlockDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
     {
         if (sender is TextBlock tb)
-            PopulateLogTextBlock(tb, (args.NewValue as LogLineItem)?.Text);
+            AttachLogTextSubscription(tb, args.NewValue as LogLineItem);
+    }
+
+    private void AttachLogTextSubscription(TextBlock tb, LogLineItem? item)
+    {
+        DetachLogTextSubscription(tb);
+        PopulateLogTextBlock(tb, item?.Text);
+        if (item is null) return;
+
+        void Handler(object? _, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(LogLineItem.Text))
+            {
+                if (tb.DispatcherQueue.HasThreadAccess)
+                    PopulateLogTextBlock(tb, item.Text);
+                else
+                    tb.DispatcherQueue.TryEnqueue(() => PopulateLogTextBlock(tb, item.Text));
+            }
+        }
+
+        item.PropertyChanged += Handler;
+        _logTextSubscriptions[tb] = new LogTextSubscription { Item = item, Handler = Handler };
+    }
+
+    private void DetachLogTextSubscription(TextBlock tb)
+    {
+        if (!_logTextSubscriptions.Remove(tb, out var sub)) return;
+        sub.Item.PropertyChanged -= sub.Handler;
     }
 
     private static void PopulateLogTextBlock(TextBlock tb, string? text)

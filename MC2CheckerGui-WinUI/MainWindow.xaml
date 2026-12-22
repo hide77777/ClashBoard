@@ -945,6 +945,7 @@
                                         <DataTemplate>
                                             <TextBlock FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
                                                        Loaded="OnLogLineTextBlockLoaded"
+                                                       Unloaded="OnLogLineTextBlockUnloaded"
                                                        DataContextChanged="OnLogLineTextBlockDataContextChanged" />
                                         </DataTemplate>
                                     </ListView.ItemTemplate>

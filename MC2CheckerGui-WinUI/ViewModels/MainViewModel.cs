@@ -209,6 +209,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         SaveCurrentSettings();
         OnPropertyChanged(nameof(Loc));
         foreach (var p in Profiles) p.RefreshRelativeTime();
+        foreach (var log in LogLines) log.RefreshLocalization();
         UpdateSelectedCountLabel();
         UpdateMihomoVersionLabel();
     }
@@ -2120,7 +2121,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (index < 0 || index >= LogLines.Count) return;
         var item = LogLines[index];
-        item.Text = item.BaseText + suffix;
+        item.SetSuffix(suffix);
         if (index == LogLines.Count - 1)
             _logFileService.EnqueueReplaceLastLine(item.Text);
     }

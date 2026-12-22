@@ -870,10 +870,31 @@ public partial class RouterProxyGroupItem : ObservableObject
     }
 }
 
-public partial class LogLineItem(string baseText) : ObservableObject
+public partial class LogLineItem : ObservableObject
 {
-    public string BaseText { get; } = baseText;
-    [ObservableProperty] public partial string Text { get; set; } = baseText;
+    public string BaseText { get; }
+    private string _suffix = "";
+    [ObservableProperty] public partial string Text { get; set; } = "";
+
+    public LogLineItem(string baseText)
+    {
+        BaseText = baseText;
+        RefreshLocalization();
+    }
+
+    public void SetSuffix(string suffix)
+    {
+        _suffix = suffix;
+        RefreshLocalization();
+    }
+
+    public void RefreshLocalization()
+    {
+        var loc = LocalizationService.Instance;
+        string localizedBase = loc.TranslateLogLine(BaseText);
+        string localizedSuffix = string.IsNullOrEmpty(_suffix) ? "" : loc.TranslateLogText(_suffix);
+        Text = localizedBase + localizedSuffix;
+    }
 }
 
 public sealed class ResultTabItem : ObservableObject
@@ -1017,6 +1038,12 @@ public sealed class TelegramConfig
     public string ApiId { get; set; } = "";
     public string ApiHash { get; set; } = "";
     public string Phone { get; set; } = "";
+}
+
+public sealed class SshConfig
+{
+    public string Username { get; set; } = "";
+    public string Password { get; set; } = "";
 }
 
 public sealed class ToolMetadata

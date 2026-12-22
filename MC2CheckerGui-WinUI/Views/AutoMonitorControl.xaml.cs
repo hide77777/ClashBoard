@@ -103,6 +103,7 @@ public sealed partial class AutoMonitorControl : UserControl
 
         RefreshHeaderSummary();
         RebuildConditionsUi();
+        _service?.RefreshLogsLocalization();
     }
 
     private void RefreshHeaderSummary()

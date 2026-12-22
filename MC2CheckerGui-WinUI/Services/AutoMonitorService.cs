@@ -104,16 +104,17 @@ public sealed class AutoMonitorService : IDisposable
         _engineCts = cts;
         NotifyUiSummary();
 
-        AppendLog("自動監視エンジンを起動中...");
+        var loc = LocalizationService.Instance;
+        AppendLog(loc.Get("Log_Mon_Starting"));
         var settings = _getSettings();
         bool started = await _mihomo.StartOrReloadAsync(settings.MihomoPath, _getProfiles(), cts.Token);
         if (!started)
         {
-            AppendLog("監視専用 mihomo の起動に失敗しました（プロファイル未読込または mihomo.exe 不在）");
+            AppendLog(loc.Get("Log_Mon_MihomoFailed"));
         }
         else
         {
-            AppendLog($"監視専用 mihomo 起動完了（ローカルノード {_mihomo.LocalNodes.Count} 件）");
+            AppendLog(loc.Format("Log_Mon_MihomoStartedFmt", _mihomo.LocalNodes.Count));
         }
 
         _ = Task.Run(() => RunPassiveLoopAsync(cts.Token), cts.Token);
@@ -129,7 +130,7 @@ public sealed class AutoMonitorService : IDisposable
         _engineCts?.Dispose();
         _engineCts = null;
         _mihomo.Stop();
-        AppendLog("自動監視エンジンを停止しました");
+        AppendLog(LocalizationService.Instance.Get("Log_Mon_Stopped"));
         FlushStateSave();
         NotifyUiSummary();
     }
@@ -141,7 +142,7 @@ public sealed class AutoMonitorService : IDisposable
         var ct = _engineCts?.Token ?? CancellationToken.None;
         bool ok = await _mihomo.StartOrReloadAsync(settings.MihomoPath, _getProfiles(), ct);
         if (ok)
-            AppendLog($"監視専用 mihomo を再読み込みしました（ノード {_mihomo.LocalNodes.Count} 件）");
+            AppendLog(LocalizationService.Instance.Format("Log_Mon_ReloadedFmt", _mihomo.LocalNodes.Count));
     }
 
     public async Task CheckNowAsync()
@@ -154,6 +155,20 @@ public sealed class AutoMonitorService : IDisposable
     {
         if (IsPausedForSpeedTest) return;
         await RunStandbyRefreshCycleAsync(CancellationToken.None);
+    }
+
+    public void RefreshLogsLocalization()
+    {
+        var loc = LocalizationService.Instance;
+        _dispatcher.TryEnqueue(() =>
+        {
+            for (int i = 0; i < Logs.Count; i++)
+            {
+                string translated = loc.TranslateLogLine(Logs[i]);
+                if (!string.Equals(translated, Logs[i], StringComparison.Ordinal))
+                    Logs[i] = translated;
+            }
+        });
     }
 
     public void ClearLogs()
@@ -179,7 +194,7 @@ public sealed class AutoMonitorService : IDisposable
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
-                AppendLog($"[Layer1] パッシブ監視エラー: {ex.Message}");
+                AppendLog(LocalizationService.Instance.Format("Log_Mon_Layer1ErrFmt", ex.Message));
             }
         }
     }
@@ -203,7 +218,7 @@ public sealed class AutoMonitorService : IDisposable
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
-                AppendLog($"[Layer2] 死活監視エラー: {ex.Message}");
+                AppendLog(LocalizationService.Instance.Format("Log_Mon_Layer2ErrFmt", ex.Message));
             }
         }
     }
@@ -226,7 +241,7 @@ public sealed class AutoMonitorService : IDisposable
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
-                AppendLog($"[Layer3] スタンバイ補充エラー: {ex.Message}");
+                AppendLog(LocalizationService.Instance.Format("Log_Mon_Layer3ErrFmt", ex.Message));
             }
         }
     }
@@ -309,7 +324,7 @@ public sealed class AutoMonitorService : IDisposable
                 else if ((nowUtc - _stallStartUtc[st.GroupName]).TotalSeconds >= cfg.PassiveStallSeconds)
                 {
                     _stallStartUtc.Remove(st.GroupName);
-                    TryTriggerPassiveCheck(st.GroupName, "ストール検知 (DL停滞)", ct);
+                    TryTriggerPassiveCheck(st.GroupName, LocalizationService.Instance.Get("Log_Mon_StallDetected"), ct);
                 }
             }
             else
@@ -326,7 +341,7 @@ public sealed class AutoMonitorService : IDisposable
                 else if ((nowUtc - _dropStartUtc[st.GroupName]).TotalSeconds >= cfg.PassiveStallSeconds)
                 {
                     _dropStartUtc.Remove(st.GroupName);
-                    TryTriggerPassiveCheck(st.GroupName, "転送速度急落検知", ct);
+                    TryTriggerPassiveCheck(st.GroupName, LocalizationService.Instance.Get("Log_Mon_DropDetected"), ct);
                 }
             }
             else
@@ -345,7 +360,7 @@ public sealed class AutoMonitorService : IDisposable
             return;
 
         _passiveTriggerCooldown[groupName] = now;
-        AppendLog($"[Layer1] {groupName}: {reason} → Layer2 即時チェック発火");
+        AppendLog(LocalizationService.Instance.Format("Log_Mon_Layer1TriggerFmt", groupName, reason));
         RecordEvent(groupName, "Alert", "", "", reason, 0);
         _ = Task.Run(() => RunActiveProbeCycleAsync(ct), ct);
     }
@@ -490,14 +505,14 @@ public sealed class AutoMonitorService : IDisposable
 
         if (string.IsNullOrEmpty(nextRouterNode))
         {
-            AppendLog($"[Layer3] {group.GroupName}: 退避可能な生存ノードが見つかりません");
+            AppendLog(LocalizationService.Instance.Format("Log_Mon_NoAliveNodeFmt", group.GroupName));
             return;
         }
 
         var assignRes = await _routerApi.AssignNodeAsync(baseUrl, settings.RouterSecret, group.GroupName, nextRouterNode, ensureMasterUsesManual: true, ct);
         if (!assignRes.Success)
         {
-            AppendLog($"[Layer3] {group.GroupName}: 緊急退避切替失敗 ({nextRouterNode})");
+            AppendLog(LocalizationService.Instance.Format("Log_Mon_FailoverFailedFmt", group.GroupName, nextRouterNode));
             return;
         }
 
@@ -514,7 +529,7 @@ public sealed class AutoMonitorService : IDisposable
             _onRouterNodeSwitched?.Invoke(group.GroupName, assignRes.ResolvedNode);
         });
 
-        AppendLog($"[Layer3 緊急退避] {group.GroupName}: {oldNode} → {assignRes.ResolvedNode} ({failState})");
+        AppendLog(LocalizationService.Instance.Format("Log_Mon_FailoverDoneFmt", group.GroupName, oldNode, assignRes.ResolvedNode, failState));
         RecordEvent(group.GroupName, "Failover", oldNode, assignRes.ResolvedNode, failState, 0);
 
         // Step 2 & 3: 裏側品質再選定 + 快適ライン判定本切替
@@ -702,8 +717,9 @@ public sealed class AutoMonitorService : IDisposable
                         _onRouterNodeSwitched?.Invoke(group.GroupName, res.ResolvedNode);
                     });
 
-                    AppendLog($"[Layer3 本切替] {group.GroupName}: {currentRouterNode} → {res.ResolvedNode} ({best.SpeedMbs:F2} MB/s, {best.LatencyMs:F0} ms)");
-                    RecordEvent(group.GroupName, "Upgrade", currentRouterNode, res.ResolvedNode, $"品質最適化 ({best.SpeedMbs:F2} MB/s)", 0);
+                    var loc = LocalizationService.Instance;
+                    AppendLog(loc.Format("Log_Mon_UpgradeDoneFmt", group.GroupName, currentRouterNode, res.ResolvedNode, best.SpeedMbs, best.LatencyMs));
+                    RecordEvent(group.GroupName, "Upgrade", currentRouterNode, res.ResolvedNode, loc.Format("Log_Mon_UpgradeReasonFmt", best.SpeedMbs), 0);
                 }
             }
         }
@@ -898,7 +914,8 @@ public sealed class AutoMonitorService : IDisposable
                     _standbyPools[g.GroupName] = [.. g.StandbyNodes];
                 }
                 foreach (var ev in snap.Events.Take(MaxEvents)) Events.Add(ev);
-                foreach (var lg in snap.Logs.Take(MaxLogs)) Logs.Add(lg);
+                var loc = LocalizationService.Instance;
+                foreach (var lg in snap.Logs.Take(MaxLogs)) Logs.Add(loc.TranslateLogLine(lg));
             }
         }
         catch { }

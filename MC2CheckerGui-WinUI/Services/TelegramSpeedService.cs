@@ -630,14 +630,14 @@ public sealed partial class TelegramSpeedService
                         if (usedParallelWorkers)
                         {
                             var parts = Enumerable.Range(0, ParallelChunkWorkers)
-                                .Select(idx => $"スレッド{idx + 1}: {Volatile.Read(ref workerSpeeds[idx]):F2} MB/s");
-                            updateLiveLogSuffix($" ({string.Join(" | ", parts)} | 合計: {avg:F2} MB/s)");
+                                .Select(idx => loc.Format("Log_Tg_ThreadFmt", idx + 1, Volatile.Read(ref workerSpeeds[idx])));
+                            updateLiveLogSuffix($" ({string.Join(" | ", parts)} | {loc.Format("Log_Tg_TotalFmt", avg)})");
                         }
                         else if (connSpeeds.Count > 0)
                         {
                             var parts = connSpeeds.OrderBy(kv => kv.Key)
-                                .Select(kv => $"スレッド{kv.Key}: {kv.Value:F2} MB/s");
-                            updateLiveLogSuffix($" ({string.Join(" | ", parts)} | 合計: {avg:F2} MB/s)");
+                                .Select(kv => loc.Format("Log_Tg_ThreadFmt", kv.Key, kv.Value));
+                            updateLiveLogSuffix($" ({string.Join(" | ", parts)} | {loc.Format("Log_Tg_TotalFmt", avg)})");
                         }
 
                         onUiUpdate();

@@ -3,6 +3,9 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace MC2CheckerGui.Services;
 
@@ -53,6 +56,243 @@ public sealed class LocalizationService : INotifyPropertyChanged
         (Get("DlgBtn_Yes"), Get("DlgBtn_No"), Get("DlgBtn_Cancel"));
 
     public string GetNoToAllButton() => Get("DlgBtn_NoToAll");
+
+    private sealed record LogPatternRule(string Key, Regex Pattern, int[] PlaceholderIndices, int LiteralLength);
+
+    private static readonly Regex TimestampPrefixRegex = new(@"^(\[\d{2}:\d{2}:\d{2}\]\s+)(.*)$", RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex SshPrefixRegex = new(@"^(\[SSH\]\s+)(.+)$", RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex SerialNodeSuffixRegex = new(@"^(\[\d+/\d+\]\s+.+?\s+\.\.\.)(\s+)(.+)$", RegexOptions.Compiled | RegexOptions.Singleline);
+    private static readonly Regex PlaceholderTokenRegex = new(@"\{(\d+)(?::([^}]+))?\}", RegexOptions.Compiled);
+
+    private static readonly Lazy<(FrozenDictionary<string, string> ExactMap, LogPatternRule[] PatternRules, LogPatternRule[] DownloadPrefixRules)> LogTranslatorData
+        = new(BuildLogTranslatorData);
+
+    private static bool IsLogTranslationKey(string key) =>
+        key.StartsWith("Log_", StringComparison.Ordinal)
+        || key.StartsWith("Status_Router", StringComparison.Ordinal)
+        || key.StartsWith("Conn_Log", StringComparison.Ordinal)
+        || key.StartsWith("Source_", StringComparison.Ordinal)
+        || key == "Ssh_ConfigMissing";
+
+    private static (FrozenDictionary<string, string> ExactMap, LogPatternRule[] PatternRules, LogPatternRule[] DownloadPrefixRules) BuildLogTranslatorData()
+    {
+        var exactMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        var patternList = new List<LogPatternRule>();
+        var dlPrefixList = new List<LogPatternRule>();
+
+        FrozenDictionary<string, string>[] dicts = [JaDict, EnDict, ZhDict];
+        var seenPatterns = new HashSet<(string Key, string Template)>();
+
+        foreach (var dict in dicts)
+        {
+            foreach (var (key, template) in dict)
+            {
+                if (!IsLogTranslationKey(key) || string.IsNullOrEmpty(template))
+                    continue;
+
+                if (!PlaceholderTokenRegex.IsMatch(template))
+                {
+                    exactMap.TryAdd(template, key);
+                    continue;
+                }
+
+                if (!seenPatterns.Add((key, template)))
+                    continue;
+
+                var rule = CompileTemplateRule(key, template, matchAsPrefix: false);
+                if (rule is not null)
+                    patternList.Add(rule);
+
+                if (key == "Log_DownloadingToolFmt")
+                {
+                    var prefixRule = CompileTemplateRule(key, template, matchAsPrefix: true);
+                    if (prefixRule is not null)
+                        dlPrefixList.Add(prefixRule);
+                }
+            }
+        }
+
+        // 固定リテラル長が長い順・プレースホルダー数が少ない順に並べ、誤マッチを防ぐ
+        patternList.Sort((a, b) =>
+        {
+            int cmp = b.LiteralLength.CompareTo(a.LiteralLength);
+            return cmp != 0 ? cmp : a.PlaceholderIndices.Length.CompareTo(b.PlaceholderIndices.Length);
+        });
+
+        return (exactMap.ToFrozenDictionary(StringComparer.Ordinal), [.. patternList], [.. dlPrefixList]);
+    }
+
+    private static LogPatternRule? CompileTemplateRule(string key, string template, bool matchAsPrefix)
+    {
+        var matches = PlaceholderTokenRegex.Matches(template);
+        if (matches.Count == 0) return null;
+
+        var sb = new StringBuilder("^");
+        var indices = new List<int>();
+        var seenIndices = new HashSet<int>();
+        int lastPos = 0;
+        int literalLen = 0;
+
+        for (int i = 0; i < matches.Count; i++)
+        {
+            var m = matches[i];
+            if (m.Index > lastPos)
+            {
+                string lit = template[lastPos..m.Index];
+                literalLen += lit.Length;
+                sb.Append(Regex.Escape(lit));
+            }
+
+            int argIdx = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+            string? formatSpec = m.Groups[2].Success ? m.Groups[2].Value : null;
+            bool isLastAtEnd = !matchAsPrefix && i == matches.Count - 1 && m.Index + m.Length == template.Length;
+
+            if (seenIndices.Add(argIdx))
+            {
+                indices.Add(argIdx);
+                if (!string.IsNullOrEmpty(formatSpec) && (formatSpec[0] is 'F' or 'f' or 'N' or 'n' or 'D' or 'd'))
+                {
+                    sb.Append($@"(?<p{argIdx}>-?\d+(?:[.,]\d+)?)");
+                }
+                else
+                {
+                    sb.Append(isLastAtEnd ? $@"(?<p{argIdx}>.+)" : $@"(?<p{argIdx}>.+?)");
+                }
+            }
+            else
+            {
+                sb.Append($@"\k<p{argIdx}>");
+            }
+
+            lastPos = m.Index + m.Length;
+        }
+
+        if (lastPos < template.Length)
+        {
+            string tail = template[lastPos..];
+            literalLen += tail.Length;
+            sb.Append(Regex.Escape(tail));
+        }
+
+        if (matchAsPrefix)
+            sb.Append("(?<rest>.+)$");
+        else
+            sb.Append('$');
+
+        var regex = new Regex(sb.ToString(), RegexOptions.Compiled | RegexOptions.Singleline);
+        return new LogPatternRule(key, regex, [.. indices], literalLen);
+    }
+
+    /// <summary>タイムスタンプ付きログ1行を現在の表示言語へ変換する（日本語⇔英語・中国語の語順差もプレースホルダー番号で吸収）</summary>
+    public string TranslateLogLine(string line)
+    {
+        if (string.IsNullOrEmpty(line)) return line;
+
+        var tsMatch = TimestampPrefixRegex.Match(line);
+        if (tsMatch.Success)
+        {
+            string prefix = tsMatch.Groups[1].Value;
+            string body = tsMatch.Groups[2].Value;
+            return prefix + TranslateLogText(body, 0);
+        }
+
+        return TranslateLogText(line, 0);
+    }
+
+    /// <summary>タイムスタンプ無しのログ本文またはサフィックスを現在の表示言語へ変換する</summary>
+    public string TranslateLogText(string text, int depth = 0)
+    {
+        if (string.IsNullOrEmpty(text) || depth > 3) return text;
+
+        // 前後の空白を保持したまま中身を変換する（UpdateLogSuffix 用の先頭スペース等）
+        int lead = 0;
+        while (lead < text.Length && char.IsWhiteSpace(text[lead])) lead++;
+        int trail = text.Length;
+        while (trail > lead && char.IsWhiteSpace(text[trail - 1])) trail--;
+        if (lead > 0 || trail < text.Length)
+        {
+            string core = text[lead..trail];
+            if (core.Length == 0) return text;
+            return text[..lead] + TranslateLogText(core, depth) + text[trail..];
+        }
+
+        // [SSH] プレフィックスを保持して本文を変換
+        var sshMatch = SshPrefixRegex.Match(text);
+        if (sshMatch.Success)
+        {
+            return sshMatch.Groups[1].Value + TranslateLogText(sshMatch.Groups[2].Value, depth + 1);
+        }
+
+        // シリアル計測行 "[1/30] NodeName ... <suffix>"
+        var serialMatch = SerialNodeSuffixRegex.Match(text);
+        if (serialMatch.Success)
+        {
+            return serialMatch.Groups[1].Value + serialMatch.Groups[2].Value + TranslateLogText(serialMatch.Groups[3].Value, depth + 1);
+        }
+
+        // Telegram 計測中の括弧内スレッド一覧 "(スレッド1: 1.23 MB/s | 合計: 1.23 MB/s)"
+        if (text.Length >= 4 && text[0] == '(' && text[^1] == ')' && text.Contains(" | ", StringComparison.Ordinal))
+        {
+            string inner = text[1..^1];
+            string[] parts = inner.Split(" | ");
+            bool changed = false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string translated = TranslateLogText(parts[i], depth + 1);
+                if (!string.Equals(translated, parts[i], StringComparison.Ordinal))
+                {
+                    parts[i] = translated;
+                    changed = true;
+                }
+            }
+            if (changed)
+                return "(" + string.Join(" | ", parts) + ")";
+        }
+
+        var (exactMap, patternRules, dlPrefixRules) = LogTranslatorData.Value;
+
+        // 1. 完全一致（高速パス）
+        if (exactMap.TryGetValue(text, out string? exactKey))
+            return Get(exactKey);
+
+        // 2. ツールダウンロード行 "{Log_DownloadingToolFmt}{suffix}" の複合マッチ
+        foreach (var rule in dlPrefixRules)
+        {
+            var m = rule.Pattern.Match(text);
+            if (m.Success)
+            {
+                string targetPrefix = ApplyTemplate(Get(rule.Key), rule.PlaceholderIndices, m, depth);
+                string rest = TranslateLogText(m.Groups["rest"].Value, depth + 1);
+                return targetPrefix + rest;
+            }
+        }
+
+        // 3. フォーマット付きテンプレートの逆引き（語順が言語間で逆転していても引数番号で正確に再構築）
+        foreach (var rule in patternRules)
+        {
+            var m = rule.Pattern.Match(text);
+            if (m.Success)
+                return ApplyTemplate(Get(rule.Key), rule.PlaceholderIndices, m, depth);
+        }
+
+        return text;
+    }
+
+    private string ApplyTemplate(string targetTemplate, int[] placeholderIndices, Match match, int depth)
+    {
+        var args = new Dictionary<int, string>(placeholderIndices.Length);
+        foreach (int idx in placeholderIndices)
+        {
+            string raw = match.Groups[$"p{idx}"].Value;
+            args[idx] = TranslateLogText(raw, depth + 1);
+        }
+
+        return PlaceholderTokenRegex.Replace(targetTemplate, m =>
+        {
+            int idx = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+            return args.TryGetValue(idx, out string? val) ? val : m.Value;
+        });
+    }
 
     private static readonly FrozenDictionary<string, string> JaDict = new Dictionary<string, string>
     {
@@ -359,6 +599,52 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Tg_CodePrompt"] = "Telegram に届いた認証コードを入力:",
         ["Tg_2faTitle"] = "Telegram 2段階認証",
         ["Tg_2faPrompt"] = "2段階認証パスワードを入力:",
+
+        // 12.5 SSH 接続認証設定
+        ["Ssh_SetupTitle"] = "SSH 接続設定",
+        ["Ssh_SetupPrompt"] = "ルーターの SSH アカウントとパスワードを入力してください。ローカルの tools\\ssh_config.json に保存され、次回以降は自動的に読み込まれます。",
+        ["Ssh_UserLabel"] = "アカウント (ユーザー名):",
+        ["Ssh_UserHint"] = "例: admin",
+        ["Ssh_PasswordLabel"] = "パスワード:",
+        ["Ssh_PasswordHint"] = "SSH パスワードを入力",
+        ["Ssh_BtnSave"] = "保存して続行",
+        ["Ssh_FillAllFields"] = "アカウントとパスワードの両方を入力してください。",
+        ["Ssh_ConfigMissing"] = "SSH 認証情報が未設定です。「編集」ボタンからアカウントとパスワードを設定してください。",
+
+        // 12.6 ログメッセージ多言語化 (AutoMonitor / YouTube / Router / Telegram)
+        ["Log_Mon_Starting"] = "自動監視エンジンを起動中...",
+        ["Log_Mon_MihomoFailed"] = "監視専用 mihomo の起動に失敗しました（プロファイル未読込または mihomo.exe 不在）",
+        ["Log_Mon_MihomoStartedFmt"] = "監視専用 mihomo 起動完了（ローカルノード {0} 件）",
+        ["Log_Mon_Stopped"] = "自動監視エンジンを停止しました",
+        ["Log_Mon_ReloadedFmt"] = "監視専用 mihomo を再読み込みしました（ノード {0} 件）",
+        ["Log_Mon_Layer1ErrFmt"] = "[Layer1] パッシブ監視エラー: {0}",
+        ["Log_Mon_Layer2ErrFmt"] = "[Layer2] 死活監視エラー: {0}",
+        ["Log_Mon_Layer3ErrFmt"] = "[Layer3] スタンバイ補充エラー: {0}",
+        ["Log_Mon_StallDetected"] = "ストール検知 (DL停滞)",
+        ["Log_Mon_DropDetected"] = "転送速度急落検知",
+        ["Log_Mon_Layer1TriggerFmt"] = "[Layer1] {0}: {1} → Layer2 即時チェック発火",
+        ["Log_Mon_NoAliveNodeFmt"] = "[Layer3] {0}: 退避可能な生存ノードが見つかりません",
+        ["Log_Mon_FailoverFailedFmt"] = "[Layer3] {0}: 緊急退避切替失敗 ({1})",
+        ["Log_Mon_FailoverDoneFmt"] = "[Layer3 緊急退避] {0}: {1} → {2} ({3})",
+        ["Log_Mon_UpgradeDoneFmt"] = "[Layer3 本切替] {0}: {1} → {2} ({3:F2} MB/s, {4:F0} ms)",
+        ["Log_Mon_UpgradeReasonFmt"] = "品質最適化 ({0:F2} MB/s)",
+        ["Log_Router_DirectSwitchFailGrpFmt"] = "[{0}] DIRECT 切替に失敗しました",
+        ["Log_Router_DirectSwitchFailFmt"] = "DIRECT 一時切替に失敗しました: {0}",
+        ["Log_Tg_ThreadFmt"] = "スレッド{0}: {1:F2} MB/s",
+        ["Log_Tg_TotalFmt"] = "合計: {0:F2} MB/s",
+        ["Log_Yt_CookieRestored"] = "[Cookie] tools\\youtube_cookies.txt が見つからないため tools\\bak\\youtube_cookies.txt から復元しました",
+        ["Log_Yt_CookieRetryFmt"] = "[Cookie] Bot判定検出 -> youtube_cookies.txt ({0}件) で再試行します...",
+        ["Log_Yt_CookieRetryBak"] = "[Cookie] 制限が継続 -> バックアップ Cookie で置き換えて再試行します...",
+        ["Log_Yt_CookieAutoRefreshFmt"] = "[Cookie] WebView2 で最新 YouTube Cookie の自動更新を試行します... (前回: {0})",
+        ["Log_Yt_CookieRetryFreshFmt"] = "[Cookie] 更新した youtube_cookies.txt ({0}件) で再試行します...",
+        ["Log_Yt_NoStream"] = "再生可能なストリームが見つかりませんでした",
+        ["Log_Yt_HlsFallback"] = "HLS(m3u8) 形式のため個別計測へ切替",
+        ["Log_Yt_ResolveTimeout"] = "ストリーム URL 解決タイムアウト",
+        ["Log_Yt_PreResolveOkFmt"] = "[事前解析] 直リンク取得成功 ({0} / {1})",
+        ["Log_Yt_PreResolveAbortFmt"] = "[事前解析] フォーマット取得不可のため中断: {0}",
+        ["Log_Yt_PreResolveWvTryFmt"] = "[事前解析] WebView2 経由でストリーム取得を試行します ({0})...",
+        ["Log_Yt_PreResolveWvOkFmt"] = "[事前解析] WebView2 ストリーム取得成功 ({0} / {1})",
+        ["Log_Yt_PreResolveFailFmt"] = "[事前解析] {0}: ストリーム取得失敗",
 
         // 13. YouTube Cookie 自動更新・アプリ内ログイン
         ["YtCookie_PromptTitle"] = "YouTube Cookie の更新",
@@ -857,6 +1143,48 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Tg_CodePrompt"] = "Enter the verification code sent to Telegram:",
         ["Tg_2faTitle"] = "Telegram 2FA",
         ["Tg_2faPrompt"] = "Enter your 2FA password:",
+        ["Ssh_SetupTitle"] = "SSH Credentials",
+        ["Ssh_SetupPrompt"] = "Enter your router SSH username and password. They will be saved locally to tools\\ssh_config.json and loaded automatically next time.",
+        ["Ssh_UserLabel"] = "Username:",
+        ["Ssh_UserHint"] = "e.g. admin",
+        ["Ssh_PasswordLabel"] = "Password:",
+        ["Ssh_PasswordHint"] = "Enter SSH password",
+        ["Ssh_BtnSave"] = "Save & Continue",
+        ["Ssh_FillAllFields"] = "Please enter both username and password.",
+        ["Ssh_ConfigMissing"] = "SSH credentials are not configured. Please click Edit to set username and password.",
+        ["Log_Mon_Starting"] = "Starting auto-monitor engine...",
+        ["Log_Mon_MihomoFailed"] = "Failed to start monitor mihomo (no profile loaded or mihomo.exe missing)",
+        ["Log_Mon_MihomoStartedFmt"] = "Monitor mihomo started ({0} local nodes)",
+        ["Log_Mon_Stopped"] = "Auto-monitor engine stopped",
+        ["Log_Mon_ReloadedFmt"] = "Monitor mihomo reloaded ({0} nodes)",
+        ["Log_Mon_Layer1ErrFmt"] = "[Layer1] Passive monitor error: {0}",
+        ["Log_Mon_Layer2ErrFmt"] = "[Layer2] Active probe error: {0}",
+        ["Log_Mon_Layer3ErrFmt"] = "[Layer3] Standby refresh error: {0}",
+        ["Log_Mon_StallDetected"] = "Stall detected (DL stuck)",
+        ["Log_Mon_DropDetected"] = "Sudden speed drop detected",
+        ["Log_Mon_Layer1TriggerFmt"] = "[Layer1] {0}: {1} -> Triggering immediate Layer2 check",
+        ["Log_Mon_NoAliveNodeFmt"] = "[Layer3] {0}: No alive fallback node found",
+        ["Log_Mon_FailoverFailedFmt"] = "[Layer3] {0}: Emergency failover failed ({1})",
+        ["Log_Mon_FailoverDoneFmt"] = "[Layer3 Failover] {0}: {1} -> {2} ({3})",
+        ["Log_Mon_UpgradeDoneFmt"] = "[Layer3 Upgrade] {0}: {1} -> {2} ({3:F2} MB/s, {4:F0} ms)",
+        ["Log_Mon_UpgradeReasonFmt"] = "Quality optimization ({0:F2} MB/s)",
+        ["Log_Router_DirectSwitchFailGrpFmt"] = "[{0}] Failed to switch to DIRECT",
+        ["Log_Router_DirectSwitchFailFmt"] = "Failed to temporarily switch to DIRECT: {0}",
+        ["Log_Tg_ThreadFmt"] = "Thread {0}: {1:F2} MB/s",
+        ["Log_Tg_TotalFmt"] = "Total: {0:F2} MB/s",
+        ["Log_Yt_CookieRestored"] = "[Cookie] tools\\youtube_cookies.txt not found; restored from tools\\bak\\youtube_cookies.txt",
+        ["Log_Yt_CookieRetryFmt"] = "[Cookie] Bot check detected -> Retrying with youtube_cookies.txt ({0} entries)...",
+        ["Log_Yt_CookieRetryBak"] = "[Cookie] Still restricted -> Retrying with backup cookies...",
+        ["Log_Yt_CookieAutoRefreshFmt"] = "[Cookie] Trying auto-refresh of YouTube cookies via WebView2... (prev: {0})",
+        ["Log_Yt_CookieRetryFreshFmt"] = "[Cookie] Retrying with updated youtube_cookies.txt ({0} entries)...",
+        ["Log_Yt_NoStream"] = "No playable stream found",
+        ["Log_Yt_HlsFallback"] = "HLS (m3u8) format detected; falling back to per-node test",
+        ["Log_Yt_ResolveTimeout"] = "Stream URL resolution timed out",
+        ["Log_Yt_PreResolveOkFmt"] = "[Pre-resolve] Direct URL acquired ({0} / {1})",
+        ["Log_Yt_PreResolveAbortFmt"] = "[Pre-resolve] Aborted due to unavailable format: {0}",
+        ["Log_Yt_PreResolveWvTryFmt"] = "[Pre-resolve] Trying stream capture via WebView2 ({0})...",
+        ["Log_Yt_PreResolveWvOkFmt"] = "[Pre-resolve] WebView2 stream captured ({0} / {1})",
+        ["Log_Yt_PreResolveFailFmt"] = "[Pre-resolve] {0}: Stream capture failed",
         ["YtCookie_PromptTitle"] = "Refresh YouTube Cookies",
         ["YtCookie_PromptMsg"] = "YouTube bot verification was triggered. Open the built-in browser to sign in to YouTube and refresh cookies?\n\n* Using a secondary/throwaway Google account is recommended.",
         ["YtCookie_WinTitle"] = "YouTube Sign-In (Acquire Cookies)",
@@ -1349,6 +1677,48 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Tg_CodePrompt"] = "请输入 Telegram 收到的验证码:",
         ["Tg_2faTitle"] = "Telegram 两步验证",
         ["Tg_2faPrompt"] = "请输入两步验证密码:",
+        ["Ssh_SetupTitle"] = "SSH 连接配置",
+        ["Ssh_SetupPrompt"] = "请输入路由器的 SSH 用户名和密码。凭据将保存在本地 tools\\ssh_config.json，下次自动读取。",
+        ["Ssh_UserLabel"] = "用户名:",
+        ["Ssh_UserHint"] = "例: admin",
+        ["Ssh_PasswordLabel"] = "密码:",
+        ["Ssh_PasswordHint"] = "请输入 SSH 密码",
+        ["Ssh_BtnSave"] = "保存并继续",
+        ["Ssh_FillAllFields"] = "请同时输入用户名和密码。",
+        ["Ssh_ConfigMissing"] = "尚未配置 SSH 凭据，请先点击“编辑”设置用户名和密码。",
+        ["Log_Mon_Starting"] = "正在启动自动监控引擎...",
+        ["Log_Mon_MihomoFailed"] = "监控专用 mihomo 启动失败（未加载配置或缺少 mihomo.exe）",
+        ["Log_Mon_MihomoStartedFmt"] = "监控专用 mihomo 已启动（本地节点 {0} 个）",
+        ["Log_Mon_Stopped"] = "自动监控引擎已停止",
+        ["Log_Mon_ReloadedFmt"] = "已重新加载监控专用 mihomo（节点 {0} 个）",
+        ["Log_Mon_Layer1ErrFmt"] = "[Layer1] 被动监控错误: {0}",
+        ["Log_Mon_Layer2ErrFmt"] = "[Layer2] 存活检测错误: {0}",
+        ["Log_Mon_Layer3ErrFmt"] = "[Layer3] 备用节点补充错误: {0}",
+        ["Log_Mon_StallDetected"] = "检测到卡顿 (下载停滞)",
+        ["Log_Mon_DropDetected"] = "检测到传输速度骤降",
+        ["Log_Mon_Layer1TriggerFmt"] = "[Layer1] {0}: {1} → 立即触发 Layer2 检测",
+        ["Log_Mon_NoAliveNodeFmt"] = "[Layer3] {0}: 未找到可用的存活备用节点",
+        ["Log_Mon_FailoverFailedFmt"] = "[Layer3] {0}: 紧急切换失败 ({1})",
+        ["Log_Mon_FailoverDoneFmt"] = "[Layer3 紧急切换] {0}: {1} → {2} ({3})",
+        ["Log_Mon_UpgradeDoneFmt"] = "[Layer3 正式切换] {0}: {1} → {2} ({3:F2} MB/s, {4:F0} ms)",
+        ["Log_Mon_UpgradeReasonFmt"] = "质量优化 ({0:F2} MB/s)",
+        ["Log_Router_DirectSwitchFailGrpFmt"] = "[{0}] 切换至 DIRECT 失败",
+        ["Log_Router_DirectSwitchFailFmt"] = "临时切换至 DIRECT 失败: {0}",
+        ["Log_Tg_ThreadFmt"] = "线程{0}: {1:F2} MB/s",
+        ["Log_Tg_TotalFmt"] = "合计: {0:F2} MB/s",
+        ["Log_Yt_CookieRestored"] = "[Cookie] 未找到 tools\\youtube_cookies.txt，已从 tools\\bak\\youtube_cookies.txt 恢复",
+        ["Log_Yt_CookieRetryFmt"] = "[Cookie] 检测到人机验证 -> 使用 youtube_cookies.txt ({0}条) 重试...",
+        ["Log_Yt_CookieRetryBak"] = "[Cookie] 仍然受限 -> 使用备份 Cookie 替换并重试...",
+        ["Log_Yt_CookieAutoRefreshFmt"] = "[Cookie] 正在尝试通过 WebView2 自动更新 YouTube Cookie... (上次: {0})",
+        ["Log_Yt_CookieRetryFreshFmt"] = "[Cookie] 使用更新后的 youtube_cookies.txt ({0}条) 重试...",
+        ["Log_Yt_NoStream"] = "未找到可播放的视频流",
+        ["Log_Yt_HlsFallback"] = "检测到 HLS(m3u8) 格式，切换为逐节点测量",
+        ["Log_Yt_ResolveTimeout"] = "解析视频流 URL 超时",
+        ["Log_Yt_PreResolveOkFmt"] = "[预解析] 成功获取直链 ({0} / {1})",
+        ["Log_Yt_PreResolveAbortFmt"] = "[预解析] 格式不可用，已中止: {0}",
+        ["Log_Yt_PreResolveWvTryFmt"] = "[预解析] 正在通过 WebView2 获取视频流 ({0})...",
+        ["Log_Yt_PreResolveWvOkFmt"] = "[预解析] WebView2 视频流获取成功 ({0} / {1})",
+        ["Log_Yt_PreResolveFailFmt"] = "[预解析] {0}: 视频流获取失败",
         ["YtCookie_PromptTitle"] = "更新 YouTube Cookie",
         ["YtCookie_PromptMsg"] = "检测到 YouTube 人机验证。是否打开内置浏览器登录 YouTube 以获取最新 Cookie？\n\n※ 出于安全考虑，建议使用非主力测试账号登录。",
         ["YtCookie_WinTitle"] = "YouTube 登录 (获取 Cookie)",
