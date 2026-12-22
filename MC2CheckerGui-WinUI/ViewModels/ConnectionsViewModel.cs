@@ -104,6 +104,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial string SearchText { get; set; } = "";
     [ObservableProperty] public partial bool IsCollecting { get; set; } = true;
     [ObservableProperty] public partial int UpdateIntervalMs { get; set; } = 1000;
+    [ObservableProperty] public partial int MaxConnectionCount { get; set; } = 0;
     [ObservableProperty] public partial string SortColumnKey { get; set; } = "";
     [ObservableProperty] public partial ConnSortOrder SortOrder { get; set; } = ConnSortOrder.None;
 
@@ -137,6 +138,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         UpdateIntervalMs = _mainVm.Settings.ConnectionUpdateIntervalMs is 100 or 200 or 500 or 1000
             ? _mainVm.Settings.ConnectionUpdateIntervalMs
             : 1000;
+        MaxConnectionCount = Math.Max(0, _mainVm.Settings.ConnectionMaxCount);
 
         LoadVisibleColumnsFromSettings();
         RefreshLocalization();
@@ -168,6 +170,56 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         _pollTimer.Interval = TimeSpan.FromMilliseconds(ms);
         _mainVm.Settings.ConnectionUpdateIntervalMs = ms;
         _mainVm.SaveCurrentSettings();
+    }
+
+    public void SetMaxConnectionCount(int maxCount)
+    {
+        if (maxCount < 0) maxCount = 0;
+        if (MaxConnectionCount == maxCount) return;
+
+        MaxConnectionCount = maxCount;
+        _mainVm.Settings.ConnectionMaxCount = maxCount;
+        _mainVm.SaveCurrentSettings();
+
+        bool trimmed;
+        lock (_masterLock)
+        {
+            trimmed = TrimMasterConnectionsLocked(maxCount);
+        }
+
+        if (trimmed)
+        {
+            UpdateFilterBadges();
+            _ = RebuildDisplayedListAsync(fullReset: false);
+        }
+    }
+
+    private bool TrimMasterConnectionsLocked(int maxCount)
+    {
+        if (maxCount <= 0 || _masterConnections.Count <= maxCount)
+            return false;
+
+        int excess = _masterConnections.Count - maxCount;
+        // 古いクローズ済み接続から優先的に削除
+        for (int i = _masterConnections.Count - 1; i >= 0 && excess > 0; i--)
+        {
+            if (!_masterConnections[i].IsActive)
+            {
+                _masterMap.Remove(_masterConnections[i].Id);
+                _masterConnections.RemoveAt(i);
+                excess--;
+            }
+        }
+
+        // まだ上限を超えている場合は古いアクティブ接続も削除
+        for (int i = _masterConnections.Count - 1; i >= 0 && excess > 0; i--)
+        {
+            _masterMap.Remove(_masterConnections[i].Id);
+            _masterConnections.RemoveAt(i);
+            excess--;
+        }
+
+        return true;
     }
 
     public void LoadVisibleColumnsFromSettings()
@@ -497,7 +549,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
                         }
                     }
 
-                    // クローズ済み履歴はクリアされるまで保持する（無制限）
+                    // 接続数の全体上限（0 で無制限）を適用
+                    TrimMasterConnectionsLocked(MaxConnectionCount);
 
                     for (int i = 0; i < _masterConnections.Count; i++)
                     {

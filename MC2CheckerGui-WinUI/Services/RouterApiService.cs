@@ -25,6 +25,8 @@ public sealed record RouterAssignResult(
 
 public sealed class RouterApiService : IDisposable
 {
+    public const string MasterProxyGroupName = "🎯 Proxy";
+
     public static readonly string[] DefaultDisplayGroupTargets =
         ["♻️ Manual", "YouTube", "Google", "AI", "GitHub", "Chat", "Twitter(X)"];
 
@@ -66,6 +68,21 @@ public sealed class RouterApiService : IDisposable
         if (!doc.RootElement.TryGetProperty("proxies", out var proxiesObj) || proxiesObj.ValueKind != JsonValueKind.Object)
             return result;
 
+        // Mihomo の GLOBAL.all には proxy-groups が YAML の定義順で格納されるため、その順序マップを構築
+        var orderMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (proxiesObj.TryGetProperty("GLOBAL", out var globalObj)
+            && globalObj.TryGetProperty("all", out var globalAllProp)
+            && globalAllProp.ValueKind == JsonValueKind.Array)
+        {
+            int idx = 0;
+            foreach (var n in globalAllProp.EnumerateArray())
+            {
+                string? name = n.GetString();
+                if (!string.IsNullOrWhiteSpace(name))
+                    orderMap.TryAdd(name, idx++);
+            }
+        }
+
         foreach (var prop in proxiesObj.EnumerateObject())
         {
             string groupName = prop.Name;
@@ -97,6 +114,11 @@ public sealed class RouterApiService : IDisposable
                 AllNodes = allNodes,
                 CurrentNode = now
             });
+        }
+
+        if (orderMap.Count > 0)
+        {
+            result = [.. result.OrderBy(g => orderMap.GetValueOrDefault(g.GroupName, int.MaxValue))];
         }
 
         return result;
@@ -168,12 +190,12 @@ public sealed class RouterApiService : IDisposable
             return new RouterAssignResult(false, putStatus, groupName, candidate, allNodes.Count, [.. allNodes.Take(5)], errBody);
         }
 
-        // 「Manual」の場合は「Main Proxy」も連動切替
+        // 「Manual」の場合は「🎯 Proxy」も連動切替
         if (ensureMasterUsesManual && IsGroupMatch(groupName, "Manual"))
         {
             try
             {
-                using var modeReq = CreateRequest(HttpMethod.Get, baseUrl, $"/proxies/{Uri.EscapeDataString("Main Proxy")}", secret);
+                using var modeReq = CreateRequest(HttpMethod.Get, baseUrl, $"/proxies/{Uri.EscapeDataString(MasterProxyGroupName)}", secret);
                 using var modeResp = await _client.SendAsync(modeReq, ct);
                 if (modeResp.IsSuccessStatusCode)
                 {
@@ -182,11 +204,11 @@ public sealed class RouterApiService : IDisposable
                     string nowMode = mDoc.RootElement.TryGetProperty("now", out var nowP) ? nowP.GetString() ?? "" : "";
                     if (!string.Equals(nowMode, groupName, StringComparison.OrdinalIgnoreCase))
                     {
-                        await SwitchGroupNodeAsync(baseUrl, secret, "Main Proxy", groupName, ct);
+                        await SwitchGroupNodeAsync(baseUrl, secret, MasterProxyGroupName, groupName, ct);
                     }
                 }
             }
-            catch { /* Main Proxy 切替失敗は無視 */ }
+            catch { /* 🎯 Proxy 切替失敗は無視 */ }
         }
 
         return new RouterAssignResult(true, putStatus, groupName, candidate, allNodes.Count, [], null);
@@ -287,7 +309,7 @@ public sealed class RouterApiService : IDisposable
             if (string.IsNullOrEmpty(c.Id) || c.Chains is not { Count: > 0 }) continue;
             bool matched = c.Chains.Any(ch =>
                 IsGroupMatch(ch, groupName) || IsGroupMatch(groupName, ch)
-                || (isManual && IsGroupMatch(ch, "Main Proxy")));
+                || (isManual && IsGroupMatch(ch, "Proxy")));
             if (matched)
                 targetIds.Add(c.Id);
         }

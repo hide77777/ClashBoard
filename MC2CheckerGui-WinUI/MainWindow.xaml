@@ -535,17 +535,17 @@
                                             <ComboBox ItemsSource="{Binding UpdateIntervalOptions}" SelectedItem="{Binding UiUpdateIntervalMs, Mode=TwoWay}" Width="82" FontSize="12" />
 
                                             <TextBlock x:Name="LblTimeout" Text="タイムアウト:" VerticalAlignment="Center" Margin="6,0,0,0" FontSize="12" Foreground="#CCCCCC" />
-                                            <TextBox x:Name="TxtMeasureTimeout" Text="5000" Width="58" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
+                                            <TextBox x:Name="TxtMeasureTimeout" Text="5000" Width="92" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
                                                      TextChanged="OnTimeoutOrThresholdTextChanged" LostFocus="OnTimeoutOrThresholdLostFocus" />
                                             <TextBlock Text="ms" VerticalAlignment="Center" Foreground="#9E9E9E" FontSize="11" />
 
                                             <TextBlock x:Name="LblYellow" Text="警告:" VerticalAlignment="Center" Margin="6,0,0,0" FontSize="12" Foreground="#FFD54F" />
-                                            <TextBox x:Name="TxtYellowThreshold" Text="400" Width="54" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
+                                            <TextBox x:Name="TxtYellowThreshold" Text="400" Width="84" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
                                                      TextChanged="OnTimeoutOrThresholdTextChanged" LostFocus="OnTimeoutOrThresholdLostFocus" />
                                             <TextBlock Text="ms" VerticalAlignment="Center" Foreground="#9E9E9E" FontSize="11" />
 
                                             <TextBlock x:Name="LblRed" Text="遅延:" VerticalAlignment="Center" Margin="6,0,0,0" FontSize="12" Foreground="#F44747" />
-                                            <TextBox x:Name="TxtRedThreshold" Text="800" Width="54" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
+                                            <TextBox x:Name="TxtRedThreshold" Text="800" Width="84" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12"
                                                      TextChanged="OnTimeoutOrThresholdTextChanged" LostFocus="OnTimeoutOrThresholdLostFocus" />
                                             <TextBlock Text="ms" VerticalAlignment="Center" Foreground="#9E9E9E" FontSize="11" />
 

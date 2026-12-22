@@ -21,6 +21,7 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
@@ -63,17 +64,25 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 3. IP フィルタボタン -->
-                <Button x:Name="BtnIpFilter" Grid.Column="2" Click="OnOpenIpFilterClick" Height="28" Margin="10,0,0,0" Padding="10,0" FontSize="12">
+                <!-- 3. 接続数の全体上限（0 で無制限） -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" Margin="10,0,0,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="LblConnMaxCount" Text="上限:" VerticalAlignment="Center" FontSize="12" Foreground="#B8B8BE" />
+                    <TextBox x:Name="TxtConnMaxCount" Width="96" Height="28" FontSize="12"
+                             PlaceholderText="0" InputScope="Number"
+                             TextChanged="OnMaxCountTextChanged" />
+                </StackPanel>
+
+                <!-- 4. IP フィルタボタン -->
+                <Button x:Name="BtnIpFilter" Grid.Column="3" Click="OnOpenIpFilterClick" Height="28" Margin="10,0,0,0" Padding="10,0" FontSize="12">
                     <TextBlock Text="{Binding IpFilterButtonLabel}" />
                 </Button>
 
-                <!-- 4. 検索ボックス (280幅) -->
-                <TextBox x:Name="TxtConnSearch" Grid.Column="3" Width="280" Height="28" FontSize="12" Margin="10,0,0,0"
+                <!-- 5. 検索ボックス (280幅) -->
+                <TextBox x:Name="TxtConnSearch" Grid.Column="4" Width="280" Height="28" FontSize="12" Margin="10,0,0,0"
                          Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
 
-                <!-- 5. 右端操作ボタン群 -->
-                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <!-- 6. 右端操作ボタン群 -->
+                <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <TextBlock x:Name="LblConnUpdateInterval" Text="更新間隔:" VerticalAlignment="Center" FontSize="12" Foreground="#B8B8BE" />
                     <ComboBox x:Name="CmbConnUpdateInterval" SelectionChanged="OnUpdateIntervalChanged" Height="28" Width="104" FontSize="12">
                         <ComboBoxItem Content="100ms" Tag="100" />

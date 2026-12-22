@@ -966,7 +966,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
                     }
                 }
 
-                // 測定中の再割当があった場合は、Main Proxy の連動切替も含めて最新表示に同期する
+                // 測定中の再割当があった場合は、🎯 Proxy の連動切替も含めて最新表示に同期する
                 if (anyReassigned)
                 {
                     await RefreshRouterGroupsAsync();
@@ -1967,7 +1967,6 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
             var existing = RouterGroups.Select(g => g.GroupName).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var candidates = allGroups
                 .Where(g => !existing.Contains(g.GroupName))
-                .OrderBy(g => g.GroupName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             if (candidates.Count == 0)

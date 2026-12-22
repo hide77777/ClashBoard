@@ -61,6 +61,7 @@ public sealed class AppSettings
     public List<string>? ConnectionVisibleColumns { get; set; }
     public int ConnectionUpdateIntervalMs { get; set; } = 1000;
     public bool ConnectionCollectEnabled { get; set; } = true;
+    public int ConnectionMaxCount { get; set; } = 0;
     public AutoMonitorConfig? AutoMonitor { get; set; }
 
     public void Normalize()
@@ -73,6 +74,7 @@ public sealed class AppSettings
         if (string.IsNullOrWhiteSpace(SelectedTestModeTag)) SelectedTestModeTag = "PING_204";
         if (string.IsNullOrWhiteSpace(MeasureIpMode)) MeasureIpMode = "IPV4";
         if (ConnectionUpdateIntervalMs is not (100 or 200 or 500 or 1000)) ConnectionUpdateIntervalMs = 1000;
+        if (ConnectionMaxCount < 0) ConnectionMaxCount = 0;
         ResultColumnWidths ??= [];
         AutoMonitor ??= new AutoMonitorConfig();
         AutoMonitor.Normalize();

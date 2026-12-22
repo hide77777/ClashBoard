@@ -27,6 +27,7 @@ public sealed partial class ConnectionsTabView : UserControl
     private int _layoutVersion = 1;
     private ScrollViewer? _listScrollViewer;
     private bool _suppressIntervalEvent;
+    private bool _suppressMaxCountEvent;
     private bool _isDragSelectingRows;
     private int _dragSelectAnchorIndex = -1;
     private int _dragSelectCurrentIndex = -1;
@@ -139,6 +140,10 @@ public sealed partial class ConnectionsTabView : UserControl
             }
         }
         _suppressIntervalEvent = false;
+
+        _suppressMaxCountEvent = true;
+        TxtConnMaxCount.Text = _vm.MaxConnectionCount.ToString();
+        _suppressMaxCountEvent = false;
 
         ApplyLocalization();
         UpdateCollectButtonVisual();
@@ -364,6 +369,9 @@ public sealed partial class ConnectionsTabView : UserControl
         ToolTipService.SetToolTip(BtnConnCollectOn, loc.Get("Conn_CollectTip"));
         ToolTipService.SetToolTip(BtnConnCollectOff, loc.Get("Conn_CollectTip"));
         TxtConnSearch.PlaceholderText = loc.Get("Conn_SearchTip");
+        LblConnMaxCount.Text = loc.Get("Conn_MaxCountLabel");
+        ToolTipService.SetToolTip(LblConnMaxCount, loc.Get("Conn_MaxCountTip"));
+        ToolTipService.SetToolTip(TxtConnMaxCount, loc.Get("Conn_MaxCountTip"));
         LblConnUpdateInterval.Text = loc.Get("Label_UpdateInterval");
         BtnOpenMc2.Content = loc.Get("Conn_OpenMc2");
         ToolTipService.SetToolTip(BtnOpenMc2, loc.Get("Conn_OpenMc2Tip"));
@@ -741,6 +749,21 @@ public sealed partial class ConnectionsTabView : UserControl
             && int.TryParse(item.Tag?.ToString(), out int ms))
         {
             _vm.SetUpdateInterval(ms);
+        }
+    }
+
+    private void OnMaxCountTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_suppressMaxCountEvent || _vm is null) return;
+        string text = TxtConnMaxCount.Text.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            _vm.SetMaxConnectionCount(0);
+            return;
+        }
+        if (int.TryParse(text, out int maxCount) && maxCount >= 0)
+        {
+            _vm.SetMaxConnectionCount(maxCount);
         }
     }
 
