@@ -1,0 +1,44 @@
+name: Sync Source to Gemini Notebook (Google Docs)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      full_sync:
+        description: "全カテゴリを一から再生成する（初回・ルール変更時）"
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: sync-gemini-notebook
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Sync changed files to Google Docs
+        env:
+          GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
+          GAS_SYNC_TOKEN: ${{ secrets.GAS_SYNC_TOKEN }}
+          SYNC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_sync && 'full' || 'auto' }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: python scripts/sync_notebook.py
