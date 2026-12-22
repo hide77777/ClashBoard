@@ -9,58 +9,62 @@ from pathlib import Path
 
 import requests
 
-# ====== 設定エリア（プロジェクトに合わせて調整可能） ======
+# ====== 設定エリア（MC2CheckerGui-WinUI 最適化版） ======
 INCLUDE_EXTS = {
-    ".cs", ".xaml", ".csproj", ".sln", ".props", ".targets",
-    ".appxmanifest", ".md", ".ps1", ".py", ".xml", ".json",
+    ".cs", ".xaml", ".csproj", ".sln", ".slnx", ".props", ".targets",
+    ".appxmanifest", ".manifest", ".md", ".ps1", ".py", ".xml", ".json",
 }
 
 EXCLUDE_DIRS = {
     ".git", ".github", ".vs", "bin", "obj", "packages",
     "TestResults", "node_modules", "publish", "x64", "x86", "ARM64",
+    "Assets", "scripts",
 }
 
 EXCLUDE_FILE_PATTERNS = [
     "*.g.cs", "*.g.i.cs", "*.designer.cs", "*.AssemblyInfo.cs",
     "*.user", "*.suo", "*.lock.json", "package-lock.json",
     "*secret*", "*credential*", "*token*", "appsettings*.json",
-    ".env*", "*.pfx", "*.key",
+    ".env*", "*.pfx", "*.key", "sync_notebook.py",
 ]
 
 MAX_FILE_BYTES = 300_000  # 300KB超のファイルはノイズ防止のためスキップ
 
-# 上から順に評価されるカテゴリ振り分けルール（正規表現・大文字小文字無視）
+# ファイル名・サブフォルダ名に対して上から順に判定（親フォルダ名 MC2CheckerGui-WinUI での誤爆を防止）
 CATEGORY_RULES = [
     (
         "MC2_01_Project_Config",
         [
-            r"\.(sln|csproj|appxmanifest|props|targets)$",
-            r"(^|/)(App\.xaml(\.cs)?|MainWindow\.xaml(\.cs)?|Program\.cs|README\.md)$",
-        ],
-    ),
-    (
-        "MC2_03_SpeedTest",
-        [
-            r"(speed|bench|ytdlp|yt_dlp|telegram|tdlib|download|latency|unlock|region)",
-        ],
-    ),
-    (
-        "MC2_04_Connections_Mihomo",
-        [
-            r"(connection|mihomo|clash|proxy|rule|yaml|sub|node|traffic|api)",
-        ],
-    ),
-    (
-        "MC2_05_AutoMonitor_Router",
-        [
-            r"(monitor|failover|auto|ssh|router|mc2|mc3|tray|state|persist)",
+            r"\.(sln|slnx|csproj|appxmanifest|manifest|props|targets)$",
+            r"(^|/)(App\.xaml(\.cs)?|Program\.cs|launchSettings\.json|README.*\.md)$",
         ],
     ),
     (
         "MC2_02_UI_Views",
         [
             r"(^|/)(Views|Controls|Converters|Styles|Themes)/",
+            r"(^|/)MainWindow\.xaml(\.cs)?$",
+            r"(^|/)MainViewModel\.cs$",
+            r"(^|/)Helpers/(DarkWindow|DragCursor|FlagIcon|TrayIcon)Helper\.cs$",
             r"\.xaml(\.cs)?$",
+        ],
+    ),
+    (
+        "MC2_05_AutoMonitor_Router",
+        [
+            r"(^|/)[^/]*AutoMonitor[^/]*$",
+        ],
+    ),
+    (
+        "MC2_03_SpeedTest",
+        [
+            r"(^|/)[^/]*(Speed|NetworkProbe|ToolDownload|RegionMatcher|TestMode)[^/]*$",
+        ],
+    ),
+    (
+        "MC2_04_Connections_Mihomo",
+        [
+            r"(^|/)[^/]*(Connection|Mihomo|Subscription|Router|MrsConverter|Rule)[^/]*$",
         ],
     ),
 ]
@@ -69,8 +73,9 @@ OVERVIEW_DOC = "MC2_00_Overview_and_Tree"
 
 EXT_TO_LANG = {
     ".cs": "csharp", ".xaml": "xml", ".csproj": "xml", ".xml": "xml",
-    ".appxmanifest": "xml", ".json": "json", ".ps1": "powershell",
-    ".py": "python", ".md": "markdown", ".sln": "text",
+    ".appxmanifest": "xml", ".manifest": "xml", ".slnx": "xml",
+    ".json": "json", ".ps1": "powershell", ".py": "python",
+    ".md": "markdown", ".sln": "text",
 }
 FENCE = "`" * 3
 # ========================================================
