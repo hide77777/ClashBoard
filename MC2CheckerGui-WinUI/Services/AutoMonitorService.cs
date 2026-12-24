@@ -107,12 +107,18 @@ public sealed class AutoMonitorService : IDisposable
         var loc = LocalizationService.Instance;
         AppendLog(loc.Get("Log_Mon_Starting"));
         var settings = _getSettings();
-        bool started = await _mihomo.StartOrReloadAsync(settings.MihomoPath, _getProfiles(), cts.Token);
+        bool started = await _mihomo.StartOrReloadAsync(
+            settings.MihomoPath,
+            _getProfiles(),
+            settings.UseRouterTestEngine,
+            settings.RouterApiUrl,
+            AppendLog,
+            cts.Token);
         if (!started)
         {
             AppendLog(loc.Get("Log_Mon_MihomoFailed"));
         }
-        else
+        else if (!_mihomo.IsRemoteRouterMode)
         {
             AppendLog(loc.Format("Log_Mon_MihomoStartedFmt", _mihomo.LocalNodes.Count));
         }
@@ -140,8 +146,14 @@ public sealed class AutoMonitorService : IDisposable
         if (!_isRunning) return;
         var settings = _getSettings();
         var ct = _engineCts?.Token ?? CancellationToken.None;
-        bool ok = await _mihomo.StartOrReloadAsync(settings.MihomoPath, _getProfiles(), ct);
-        if (ok)
+        bool ok = await _mihomo.StartOrReloadAsync(
+            settings.MihomoPath,
+            _getProfiles(),
+            settings.UseRouterTestEngine,
+            settings.RouterApiUrl,
+            AppendLog,
+            ct);
+        if (ok && !_mihomo.IsRemoteRouterMode)
             AppendLog(LocalizationService.Instance.Format("Log_Mon_ReloadedFmt", _mihomo.LocalNodes.Count));
     }
 
@@ -379,13 +391,12 @@ public sealed class AutoMonitorService : IDisposable
             var targetGroups = ResolveMonitoredGroups(allGroups, cfg);
 
             var probeCache = new Dictionary<string, MonitorProbeOutcome>(StringComparer.Ordinal);
-            var client = new System.Net.Http.HttpClient(new System.Net.Http.SocketsHttpHandler
-            {
-                Proxy = new System.Net.WebProxy($"http://127.0.0.1:{AutoMonitorMihomoService.WorkerBasePort}"),
-                UseProxy = true,
-                ConnectTimeout = TimeSpan.FromSeconds(3),
-                SslOptions = new System.Net.Security.SslClientAuthenticationOptions { RemoteCertificateValidationCallback = (_, _, _, _) => true }
-            });
+            var client = MihomoHttpHelper.CreateProxyClient(
+                AutoMonitorMihomoService.WorkerBasePort,
+                TimeSpan.FromMilliseconds(Math.Max(3000, cfg.DeadTimeoutMs + 1000)),
+                disableConnectionPooling: true,
+                ignoreSslErrors: true,
+                host: _mihomo.ProxyHost);
 
             try
             {
@@ -914,8 +925,8 @@ public sealed class AutoMonitorService : IDisposable
                     _standbyPools[g.GroupName] = [.. g.StandbyNodes];
                 }
                 foreach (var ev in snap.Events.Take(MaxEvents)) Events.Add(ev);
-                var loc = LocalizationService.Instance;
-                foreach (var lg in snap.Logs.Take(MaxLogs)) Logs.Add(loc.TranslateLogLine(lg));
+                // 起動時に全ログへ Regex 逆引き翻訳を走らせると起動遅延の原因になるため、そのまま復元し言語切替時のみ翻訳する
+                foreach (var lg in snap.Logs.Take(MaxLogs)) Logs.Add(lg);
             }
         }
         catch { }
@@ -949,6 +960,9 @@ public sealed class AutoMonitorService : IDisposable
     }
 
     public void FlushStateSave() => SaveSnapshotSafe();
+
+    public (string RouterApiUrl, string WorkDir)? DetachRemoteStopTarget()
+        => _mihomo.DetachRemoteStopTarget();
 
     public void Dispose()
     {

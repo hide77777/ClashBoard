@@ -7,6 +7,7 @@ using MC2CheckerGui.Models;
 using MC2CheckerGui.Services;
 using MC2CheckerGui.ViewModels;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -25,21 +26,32 @@ public sealed partial class ConnectionsTabView : UserControl
     private MainViewModel? _mainVm;
     private string _rightClickedColumnKey = "Host";
     private int _layoutVersion = 1;
+    private int _dragColIndex = -1;
+    private double _dragStartX;
+    private double _dragStartWidth;
+    private static readonly InputCursor ResizeWestEastCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
     private ScrollViewer? _listScrollViewer;
     private bool _suppressIntervalEvent;
     private bool _suppressMaxCountEvent;
     private bool _isDragSelectingRows;
     private int _dragSelectAnchorIndex = -1;
     private int _dragSelectCurrentIndex = -1;
+    private enum ScrollPinMode { Offset, Top, Bottom }
+
     private bool _isRestoringScroll;
     private bool _scrollEventsAttached;
     private long _scrollRestoreVersion;
     private double _pinnedScrollOffset;
+    private ScrollPinMode _pinnedScrollMode = ScrollPinMode.Top;
     private long _lastUserScrollInputTick;
     private const long UserScrollWindowMs = 800;
+    private int _pendingFlagRefresh;
 
-    private static void PopulateTextWithFlags(StackPanel panel, string text, Brush foreground)
-        => FlagIconHelper.PopulateTextWithFlags(panel, text, foreground, flagWidth: 15, flagHeight: 10, flagRightMargin: 2);
+    private static void PopulateChainsWithFlags(StackPanel panel, string text, Brush foreground)
+        => FlagIconHelper.PopulateSegmentedNodesWithFlags(panel, text, " ◎ ", foreground, flagWidth: 15, flagHeight: 10, flagRightMargin: 2);
+
+    private static void PopulateOutboundWithFlags(StackPanel panel, string text, Brush foreground)
+        => FlagIconHelper.PopulateNodeWithFlag(panel, text, foreground, flagWidth: 15, flagHeight: 10, flagRightMargin: 2);
 
     private static bool IsInsideButton(DependencyObject? source)
     {
@@ -105,6 +117,7 @@ public sealed partial class ConnectionsTabView : UserControl
     {
         InitializeComponent();
         Loaded += OnLoaded;
+        Unloaded += OnUnloaded;
     }
 
     public void Initialize(MainViewModel mainVm, ConnectionsViewModel connVm)
@@ -179,6 +192,39 @@ public sealed partial class ConnectionsTabView : UserControl
         _vm?.NotifyUserScrolled();
     }
 
+    private double ResolvePinnedTargetOffset()
+    {
+        if (_listScrollViewer is null) return 0;
+        double maxScroll = Math.Max(0, _listScrollViewer.ScrollableHeight);
+        return _pinnedScrollMode switch
+        {
+            ScrollPinMode.Top => 0,
+            ScrollPinMode.Bottom => maxScroll,
+            _ => Math.Clamp(_pinnedScrollOffset, 0, maxScroll)
+        };
+    }
+
+    private void UpdatePinnedModeFromOffset(double current)
+    {
+        if (_listScrollViewer is null) return;
+        double maxScroll = Math.Max(0, _listScrollViewer.ScrollableHeight);
+        if (current <= 1.0)
+        {
+            _pinnedScrollMode = ScrollPinMode.Top;
+            _pinnedScrollOffset = 0;
+        }
+        else if (maxScroll > 0 && current >= maxScroll - 1.5)
+        {
+            _pinnedScrollMode = ScrollPinMode.Bottom;
+            _pinnedScrollOffset = maxScroll;
+        }
+        else
+        {
+            _pinnedScrollMode = ScrollPinMode.Offset;
+            _pinnedScrollOffset = current;
+        }
+    }
+
     private void EnsureScrollViewer()
     {
         if (_listScrollViewer is null)
@@ -187,7 +233,7 @@ public sealed partial class ConnectionsTabView : UserControl
             if (_listScrollViewer is not null && !_scrollEventsAttached)
             {
                 _scrollEventsAttached = true;
-                _pinnedScrollOffset = _listScrollViewer.VerticalOffset;
+                UpdatePinnedModeFromOffset(_listScrollViewer.VerticalOffset);
                 _listScrollViewer.ViewChanged += OnListViewScrollChanged;
             }
         }
@@ -200,19 +246,19 @@ public sealed partial class ConnectionsTabView : UserControl
         double current = _listScrollViewer.VerticalOffset;
         if (IsUserScrollingActive())
         {
-            _pinnedScrollOffset = current;
+            UpdatePinnedModeFromOffset(current);
             _vm?.NotifyUserScrolled();
             return;
         }
 
-        // ユーザー操作以外の勝手なスクロール（ソート・追加時のアンカー追従など）は元の位置へ引き戻す
-        double clampedPinned = Math.Clamp(_pinnedScrollOffset, 0, Math.Max(0, _listScrollViewer.ScrollableHeight));
-        if (Math.Abs(current - clampedPinned) > 0.5)
+        // ユーザー操作以外の勝手なスクロール（ソート・追加時のアンカー追従など）は固定位置（一番上 / 一番下 / 記録位置）へ引き戻す
+        double target = ResolvePinnedTargetOffset();
+        if (Math.Abs(current - target) > 0.5)
         {
             _isRestoringScroll = true;
             try
             {
-                _listScrollViewer.ChangeView(null, clampedPinned, null, disableAnimation: true);
+                _listScrollViewer.ChangeView(null, target, null, disableAnimation: true);
             }
             finally
             {
@@ -223,6 +269,8 @@ public sealed partial class ConnectionsTabView : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        NodeRegionStore.RegionChanged -= OnNodeRegionChanged;
+        NodeRegionStore.RegionChanged += OnNodeRegionChanged;
         EnsureScrollViewer();
 
         ConnectionsListView.AddHandler(BringIntoViewRequestedEvent, new TypedEventHandler<UIElement, BringIntoViewRequestedEventArgs>((_, args) =>
@@ -251,6 +299,45 @@ public sealed partial class ConnectionsTabView : UserControl
         }), true);
     }
 
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        NodeRegionStore.RegionChanged -= OnNodeRegionChanged;
+    }
+
+    private void OnNodeRegionChanged(string _, string __)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _pendingFlagRefresh, 1) != 0)
+            return;
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _pendingFlagRefresh, 0);
+            RefreshVisibleRowFlags();
+        });
+    }
+
+    private void RefreshVisibleRowFlags()
+    {
+        if (_vm is null) return;
+        foreach (var item in _vm.DisplayedConnections)
+        {
+            if (ConnectionsListView.ContainerFromItem(item) is ListViewItem lvi
+                && lvi.ContentTemplateRoot is Grid rowGrid)
+            {
+                foreach (var child in rowGrid.Children)
+                {
+                    if (child is StackPanel sp && sp.Tag is string key)
+                    {
+                        if (key == "Chains")
+                            PopulateChainsWithFlags(sp, item.ChainsDisplay, item.ForegroundBrush);
+                        else if (key == "Outbound")
+                            PopulateOutboundWithFlags(sp, item.OutboundNodeDisplay, item.ForegroundBrush);
+                    }
+                }
+            }
+        }
+    }
+
     private IReadOnlySet<ConnectionItem>? GetVisibleItems()
     {
         if (_vm is null || ConnectionsListView.ItemsPanelRoot is not ItemsStackPanel panel)
@@ -277,30 +364,29 @@ public sealed partial class ConnectionsTabView : UserControl
             return;
         }
 
-        // ユーザー操作中でなければ直前に記録した固定位置を基準にする
+        // ユーザー操作中でなければ直前に記録した固定位置（一番上 / 一番下 / 記録オフセット）を基準にする
         if (IsUserScrollingActive())
-            _pinnedScrollOffset = _listScrollViewer.VerticalOffset;
+            UpdatePinnedModeFromOffset(_listScrollViewer.VerticalOffset);
 
-        double savedOffset = _pinnedScrollOffset;
         long version = ++_scrollRestoreVersion;
 
         _isRestoringScroll = true;
         try
         {
             updateAction();
-            RestoreScrollOffsetImmediate(savedOffset);
+            RestoreScrollOffsetImmediate(ResolvePinnedTargetOffset());
         }
         finally
         {
             _isRestoringScroll = false;
         }
 
-        // レイアウト確定後の遅延スクロール調整（アンカー追従など）を元に戻す
+        // レイアウト確定後の遅延スクロール調整（アンカー追従や ScrollableHeight 更新）後に固定位置を適用する
         DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (_listScrollViewer is null || _scrollRestoreVersion != version) return;
             if (IsUserScrollingActive() || _vm?.IsContextMenuOpen == true) return;
-            double target = Math.Clamp(_pinnedScrollOffset, 0, Math.Max(0, _listScrollViewer.ScrollableHeight));
+            double target = ResolvePinnedTargetOffset();
             if (Math.Abs(_listScrollViewer.VerticalOffset - target) > 0.5)
             {
                 _isRestoringScroll = true;
@@ -440,6 +526,54 @@ public sealed partial class ConnectionsTabView : UserControl
 
             Grid.SetColumn(hdrBtn, i);
             HeaderGrid.Children.Add(hdrBtn);
+
+            if (key != "Close")
+            {
+                int colIndex = i;
+                string colKey = key;
+                var thumb = new Border
+                {
+                    Width = 8,
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    Margin = new Thickness(0, 0, -4, 0)
+                };
+                Canvas.SetZIndex(thumb, 10);
+                DragCursorHelper.SetCursor(thumb, ResizeWestEastCursor);
+
+                thumb.PointerPressed += (_, e) =>
+                {
+                    if (!e.GetCurrentPoint(thumb).Properties.IsLeftButtonPressed) return;
+                    e.Handled = true;
+                    _dragColIndex = colIndex;
+                    _dragStartX = e.GetCurrentPoint(HeaderGrid).Position.X;
+                    _dragStartWidth = HeaderGrid.ColumnDefinitions[colIndex].ActualWidth;
+                    thumb.CapturePointer(e.Pointer);
+                };
+                thumb.PointerMoved += (_, e) =>
+                {
+                    if (_dragColIndex != colIndex || _vm is null) return;
+                    e.Handled = true;
+                    double curX = e.GetCurrentPoint(HeaderGrid).Position.X;
+                    double newWidth = Math.Clamp(Math.Round(_dragStartWidth + (curX - _dragStartX)), 46, 1200);
+                    _vm.ColumnWidths[colKey] = newWidth;
+                    ApplyColumnWidthLive(colIndex, newWidth);
+                };
+                void EndDrag(object _, PointerRoutedEventArgs e)
+                {
+                    if (_dragColIndex != colIndex) return;
+                    _dragColIndex = -1;
+                    thumb.ReleasePointerCapture(e.Pointer);
+                    _vm?.SaveColumnWidths();
+                }
+                thumb.PointerReleased += EndDrag;
+                thumb.PointerCaptureLost += EndDrag;
+                thumb.Tapped += (_, e) => e.Handled = true;
+
+                Grid.SetColumn(thumb, colIndex);
+                HeaderGrid.Children.Add(thumb);
+            }
         }
 
         // 既に生成済みの行コンテナにも新レイアウトを適用
@@ -494,9 +628,9 @@ public sealed partial class ConnectionsTabView : UserControl
                     if (child is StackPanel sp && sp.Tag is string key)
                     {
                         if (key == "Chains")
-                            PopulateTextWithFlags(sp, item.ChainsDisplay, item.ForegroundBrush);
+                            PopulateChainsWithFlags(sp, item.ChainsDisplay, item.ForegroundBrush);
                         else if (key == "Outbound")
-                            PopulateTextWithFlags(sp, item.OutboundNodeDisplay, item.ForegroundBrush);
+                            PopulateOutboundWithFlags(sp, item.OutboundNodeDisplay, item.ForegroundBrush);
                     }
                 }
             }
@@ -621,10 +755,29 @@ public sealed partial class ConnectionsTabView : UserControl
         };
     }
 
+    private void ApplyColumnWidthLive(int colIndex, double width)
+    {
+        if (colIndex < 0 || colIndex >= HeaderGrid.ColumnDefinitions.Count) return;
+        var gl = new GridLength(width);
+        HeaderGrid.ColumnDefinitions[colIndex].Width = gl;
+
+        if (_vm is null) return;
+        foreach (var item in _vm.DisplayedConnections)
+        {
+            if (ConnectionsListView.ContainerFromItem(item) is ListViewItem lvi
+                && lvi.ContentTemplateRoot is Grid rowGrid
+                && colIndex < rowGrid.ColumnDefinitions.Count)
+            {
+                rowGrid.ColumnDefinitions[colIndex].Width = gl;
+            }
+        }
+    }
+
     private void AutoFitColumn(string colKey)
     {
         if (_vm is null || colKey == "Close") return;
         AutoFitColumnCore(colKey);
+        _vm.SaveColumnWidths();
         RebuildHeaderAndRows();
     }
 
@@ -639,7 +792,10 @@ public sealed partial class ConnectionsTabView : UserControl
             changed = true;
         }
         if (changed)
+        {
+            _vm.SaveColumnWidths();
             RebuildHeaderAndRows();
+        }
     }
 
     private void AutoFitColumnCore(string colKey)
@@ -660,7 +816,7 @@ public sealed partial class ConnectionsTabView : UserControl
             if (string.IsNullOrEmpty(val)) continue;
 
             double contentWidth = measurePanel is not null
-                ? MeasureFlagPanelWidth(measurePanel, val, measureBrush)
+                ? MeasureFlagPanelWidth(measurePanel, colKey, val, measureBrush)
                 : MeasureTextWidth(val);
             double w = contentWidth + pad;
             if (w > maxWidth) maxWidth = w;
@@ -669,10 +825,13 @@ public sealed partial class ConnectionsTabView : UserControl
         _vm.ColumnWidths[colKey] = Math.Clamp(Math.Ceiling(maxWidth), 46, 900);
     }
 
-    private static double MeasureFlagPanelWidth(StackPanel panel, string text, Brush foreground)
+    private static double MeasureFlagPanelWidth(StackPanel panel, string colKey, string text, Brush foreground)
     {
-        // 実描画(PopulateTextWithFlags)と同じ要素構成（国旗 Image + Spacing + IsColorFontEnabled TextBlock）で計測する
-        PopulateTextWithFlags(panel, text, foreground);
+        // 実描画と同じ要素構成（国旗 Image + Spacing + IsColorFontEnabled TextBlock）で計測する
+        if (colKey == "Chains")
+            PopulateChainsWithFlags(panel, text, foreground);
+        else
+            PopulateOutboundWithFlags(panel, text, foreground);
         panel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         return panel.DesiredSize.Width;
     }

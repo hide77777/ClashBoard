@@ -45,6 +45,18 @@ public sealed class AsyncPauseGate
     }
 }
 
+public sealed record LatencyCalibrationUpdate(
+    double? Ipv4LatencyMs,
+    double? Ipv6LatencyMs,
+    string? UpdatedDetail,
+    string? Ipv4 = null,
+    string? Ipv6 = null,
+    string? Ipv4Host = null,
+    string? Ipv6Host = null,
+    string? UpdatedStatus = null,
+    string? UpdatedRegionCode = null,
+    double? UpdatedTotalMb = null);
+
 public sealed partial class NetworkProbeService
 {
     private readonly record struct DohCacheEntry(string Ipv4, string Ipv6, DateTime ExpiresAtUtc);
@@ -55,7 +67,9 @@ public sealed partial class NetworkProbeService
     [
         with(StringComparer.OrdinalIgnoreCase),
         "api4.ipify.org", "api6.ipify.org", "api.ipify.org",
-        "ip-api.com", "ipwho.is", "1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"
+        "api.country.is", "ip-api.com", "ipwho.is",
+        "1.1.1.1", "8.8.8.8", "2606:4700:4700::1111",
+        "cp.cloudflare.com", "www.cloudflare.com", "cloudflare-dns.com", "dns.google"
     ];
 
     private static readonly HashSet<string> BlockedCountryCodes =
@@ -78,30 +92,117 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
     [GeneratedRegex(@"""countryCode""\s*:\s*""([A-Z]{2,3})""")]
     private static partial Regex RxGemCountry2();
 
+    private static bool IsValidCountryCode(string? code) =>
+        !string.IsNullOrEmpty(code)
+        && code.Length == 2
+        && code is not ("XX" or "T1")
+        && code[0] is >= 'A' and <= 'Z'
+        && code[1] is >= 'A' and <= 'Z';
+
+    private static string ValidateAndNormalizeCountry(string? raw)
+    {
+        string code = NormalizeCountryCode(raw);
+        return IsValidCountryCode(code) ? code : "-";
+    }
+
+    private static async Task<string> RaceFirstValidAsync(
+        Func<CancellationToken, Task<string>>[] probes,
+        Func<string, bool> isValid,
+        CancellationToken ct,
+        int staggerMs = 600)
+    {
+        if (probes.Length == 0) return "-";
+
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pending = new List<Task<string>>(probes.Length);
+        int nextIdx = 0;
+
+        void LaunchNext()
+        {
+            if (nextIdx < probes.Length)
+                pending.Add(probes[nextIdx++](raceCts.Token));
+        }
+
+        // Hedged Request: 正常ノードでは 1 本目のみで完結させて同時接続爆発を抑え、
+        // 遅延・失敗時のみ段階的にフォールバックを並列起動する
+        LaunchNext();
+
+        while (pending.Count > 0)
+        {
+            Task<string>? finished = null;
+            if (nextIdx < probes.Length && staggerMs > 0)
+            {
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(raceCts.Token);
+                var delayTask = Task.Delay(staggerMs, delayCts.Token);
+                var allWait = new List<Task>(pending.Count + 1);
+                allWait.AddRange(pending);
+                allWait.Add(delayTask);
+
+                var completed = await Task.WhenAny(allWait).ConfigureAwait(false);
+                if (ReferenceEquals(completed, delayTask))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    LaunchNext();
+                    continue;
+                }
+
+                await delayCts.CancelAsync().ConfigureAwait(false);
+                finished = (Task<string>)completed;
+            }
+            else
+            {
+                finished = await Task.WhenAny(pending).ConfigureAwait(false);
+            }
+
+            pending.Remove(finished);
+            try
+            {
+                string result = await finished.ConfigureAwait(false);
+                if (isValid(result))
+                {
+                    await raceCts.CancelAsync().ConfigureAwait(false);
+                    if (pending.Count > 0)
+                        _ = Task.WhenAll(pending).ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    return result;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // 他のプローブにフォールバック
+            }
+
+            if (pending.Count == 0 && nextIdx < probes.Length)
+                LaunchNext();
+        }
+
+        return "-";
+    }
+
     public static async Task<string> LookupNodeExitCountryAsync(
         HttpClient proxyClient,
         string measureIpMode,
         int measureTimeoutMs,
         CancellationToken ct)
     {
-        int timeoutMs = Math.Clamp(measureTimeoutMs, 1500, 3500);
+        // ユーザーが設定したタイムアウトを尊重（高遅延ノードでも 3.5 秒で打ち切られないようにする）
+        int stageTimeoutMs = Math.Clamp(measureTimeoutMs, 2000, 10000);
         string mode = measureIpMode.ToUpperInvariant();
 
-        async Task<string> FetchTraceAsync(string url)
+        async Task<string> FetchTraceAsync(string url, CancellationToken token)
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(stageTimeoutMs);
             try
             {
-                using var resp = await proxyClient.GetAsync(url, cts.Token);
+                using var resp = await proxyClient.GetAsync(url, cts.Token).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode) return "-";
-                string body = await resp.Content.ReadAsStringAsync(cts.Token);
+                string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
                 var m = RxTraceLoc().Match(body);
-                if (!m.Success) return "-";
-                string code = NormalizeCountryCode(m.Groups[1].Value);
-                if (code.Length is < 2 or > 3 || code is "XX" or "T1" || !code.All(c => c is >= 'A' and <= 'Z'))
-                    return "-";
-                return code;
+                return m.Success ? ValidateAndNormalizeCountry(m.Groups[1].Value) : "-";
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -113,14 +214,119 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
             }
         }
 
+        async Task<string> FetchJsonCountryAsync(string url, string propertyName, CancellationToken token)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(stageTimeoutMs);
+            try
+            {
+                using var resp = await proxyClient.GetAsync(url, cts.Token).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return "-";
+                await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token).ConfigureAwait(false);
+                if (doc.RootElement.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String)
+                    return ValidateAndNormalizeCountry(prop.GetString());
+                return "-";
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return "-";
+            }
+        }
+
+        async Task<string> FetchGoogleFallbackCountryAsync(CancellationToken token)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(stageTimeoutMs);
+            try
+            {
+                using var resp = await proxyClient.GetAsync("https://music.youtube.com/", HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return "-";
+                await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                byte[] buf = new byte[65536];
+                int totalRead = 0;
+                while (totalRead < buf.Length)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(totalRead, buf.Length - totalRead), cts.Token).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    totalRead += n;
+                    if (totalRead >= 16384)
+                    {
+                        string partial = System.Text.Encoding.UTF8.GetString(buf, 0, totalRead);
+                        var mp = RxYtInnerGl().Match(partial);
+                        if (mp.Success)
+                        {
+                            string c = ValidateAndNormalizeCountry(mp.Groups[1].Value);
+                            if (c != "-") return c;
+                        }
+                    }
+                }
+                string head = System.Text.Encoding.UTF8.GetString(buf, 0, totalRead);
+                var m1 = RxYtInnerGl().Match(head);
+                if (m1.Success)
+                {
+                    string c = ValidateAndNormalizeCountry(m1.Groups[1].Value);
+                    if (c != "-") return c;
+                }
+                var m2 = RxYtGl().Match(head);
+                return m2.Success ? ValidateAndNormalizeCountry(m2.Groups[1].Value) : "-";
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return "-";
+            }
+        }
+
+        // Stage 1: 最速の Cloudflare Trace を段階的フォールバック実行（IP リテラル規制・port 80 規制を回避するため HTTPS & ドメインも併用）
+        Func<CancellationToken, Task<string>>[] stage1 = mode switch
+        {
+            "IPV6" =>
+            [
+                t => FetchTraceAsync("http://[2606:4700:4700::1111]/cdn-cgi/trace", t),
+                t => FetchTraceAsync("https://[2606:4700:4700::1111]/cdn-cgi/trace", t),
+                t => FetchTraceAsync("https://cp.cloudflare.com/cdn-cgi/trace", t)
+            ],
+            "DUAL" =>
+            [
+                t => FetchTraceAsync("http://1.1.1.1/cdn-cgi/trace", t),
+                t => FetchTraceAsync("http://[2606:4700:4700::1111]/cdn-cgi/trace", t),
+                t => FetchTraceAsync("https://cp.cloudflare.com/cdn-cgi/trace", t)
+            ],
+            _ =>
+            [
+                t => FetchTraceAsync("http://1.1.1.1/cdn-cgi/trace", t),
+                t => FetchTraceAsync("https://1.1.1.1/cdn-cgi/trace", t),
+                t => FetchTraceAsync("https://cp.cloudflare.com/cdn-cgi/trace", t)
+            ]
+        };
+
+        string code = await RaceFirstValidAsync(stage1, IsValidCountryCode, ct, staggerMs: 350).ConfigureAwait(false);
+        if (code != "-") return code;
+
+        // Stage 2: Cloudflare 不可または loc=XX の場合に他プロバイダ GeoIP API（+ IPv6 時は IPv4 出口）を段階的フォールバック実行
+        var stage2 = new List<Func<CancellationToken, Task<string>>>
+        {
+            t => FetchJsonCountryAsync("https://api.country.is/", "country", t),
+            t => FetchJsonCountryAsync("https://ipwho.is/?fields=success,country_code", "country_code", t),
+            t => FetchJsonCountryAsync("http://ip-api.com/json/?fields=status,countryCode", "countryCode", t),
+            t => FetchTraceAsync("https://www.cloudflare.com/cdn-cgi/trace", t)
+        };
         if (mode == "IPV6")
-            return await FetchTraceAsync("http://[2606:4700:4700::1111]/cdn-cgi/trace");
+            stage2.Add(t => FetchTraceAsync("http://1.1.1.1/cdn-cgi/trace", t));
 
-        string v4 = await FetchTraceAsync("http://1.1.1.1/cdn-cgi/trace");
-        if (mode == "DUAL" && v4 == "-")
-            return await FetchTraceAsync("http://[2606:4700:4700::1111]/cdn-cgi/trace");
+        code = await RaceFirstValidAsync([.. stage2], IsValidCountryCode, ct, staggerMs: 350).ConfigureAwait(false);
+        if (code != "-") return code;
 
-        return v4;
+        // Stage 3: Cloudflare / サードパーティ GeoIP が全滅した場合の最終フォールバック（Gstatic OK なら Google 経路は到達可能）
+        return await FetchGoogleFallbackCountryAsync(ct).ConfigureAwait(false);
     }
 
     public static async Task<(string Ipv4, string Ipv6)> ResolveHostIpsViaProxyAsync(
@@ -129,7 +335,8 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         string nodeName,
         string measureIpMode,
         int measureTimeoutMs,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool bypassCache = false)
     {
         string host = ExtractPureHost(rawHost);
         if (string.IsNullOrEmpty(host) || host == "-")
@@ -147,34 +354,55 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         bool needV6 = mode != "IPV4";
 
         string cacheKey = $"{nodeName}|{mode}|{host}";
-        if (DohCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow)
+        if (!bypassCache && DohCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow)
             return (cached.Ipv4, cached.Ipv6);
 
-        int perEndpointTimeoutMs = Math.Clamp(measureTimeoutMs, 1500, 4000);
+        int primaryTimeoutMs = Math.Clamp(measureTimeoutMs, 1200, 3000);
+        int fallbackTimeoutMs = Math.Clamp(measureTimeoutMs / 2, 1000, 2000);
 
         async Task<string> QueryDohAsync(string recordType, AddressFamily expectedFamily)
         {
-            string[] endpoints =
-            [
-                $"https://1.1.1.1/dns-query?name={Uri.EscapeDataString(host)}&type={recordType}",
-                $"https://8.8.8.8/dns-query?name={Uri.EscapeDataString(host)}&type={recordType}"
-            ];
+            string encodedHost = Uri.EscapeDataString(host);
+            string[] primaryEndpoints = mode == "IPV6"
+                ?
+                [
+                    $"https://[2606:4700:4700::1111]/dns-query?name={encodedHost}&type={recordType}",
+                    $"https://dns.google/dns-query?name={encodedHost}&type={recordType}"
+                ]
+                :
+                [
+                    $"https://1.1.1.1/dns-query?name={encodedHost}&type={recordType}",
+                    $"https://8.8.8.8/dns-query?name={encodedHost}&type={recordType}"
+                ];
+
+            string[] fallbackEndpoints = mode == "IPV6"
+                ?
+                [
+                    $"https://cloudflare-dns.com/dns-query?name={encodedHost}&type={recordType}",
+                    $"https://1.1.1.1/dns-query?name={encodedHost}&type={recordType}",
+                    $"https://8.8.8.8/dns-query?name={encodedHost}&type={recordType}"
+                ]
+                :
+                [
+                    $"https://cloudflare-dns.com/dns-query?name={encodedHost}&type={recordType}",
+                    $"https://dns.google/dns-query?name={encodedHost}&type={recordType}"
+                ];
 
             int expectedTypeNum = expectedFamily == AddressFamily.InterNetwork ? 1 : 28;
 
-            foreach (var ep in endpoints)
+            async Task<string> QuerySingleEndpointAsync(string ep, int epTimeoutMs, CancellationToken token)
             {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(perEndpointTimeoutMs);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                cts.CancelAfter(epTimeoutMs);
                 try
                 {
                     using var req = new HttpRequestMessage(HttpMethod.Get, ep);
                     req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-json"));
-                    using var resp = await proxyClient.SendAsync(req, cts.Token);
-                    if (!resp.IsSuccessStatusCode) continue;
+                    using var resp = await proxyClient.SendAsync(req, cts.Token).ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode) return "-";
 
-                    await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
-                    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token);
+                    await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token).ConfigureAwait(false);
                     if (doc.RootElement.TryGetProperty("Answer", out var ansProp) && ansProp.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var ans in ansProp.EnumerateArray())
@@ -202,13 +430,26 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                 {
                     // 次のエンドポイントへフォールバック
                 }
+                return "-";
             }
-            return "-";
+
+            string primaryRes = await RaceFirstValidAsync(
+                [.. primaryEndpoints.Select<string, Func<CancellationToken, Task<string>>>(ep => t => QuerySingleEndpointAsync(ep, primaryTimeoutMs, t))],
+                static r => !string.IsNullOrEmpty(r) && r != "-",
+                ct,
+                staggerMs: 250).ConfigureAwait(false);
+            if (primaryRes != "-") return primaryRes;
+
+            return await RaceFirstValidAsync(
+                [.. fallbackEndpoints.Select<string, Func<CancellationToken, Task<string>>>(ep => t => QuerySingleEndpointAsync(ep, fallbackTimeoutMs, t))],
+                static r => !string.IsNullOrEmpty(r) && r != "-",
+                ct,
+                staggerMs: 250).ConfigureAwait(false);
         }
 
         Task<string> v4Task = needV4 ? QueryDohAsync("A", AddressFamily.InterNetwork) : Task.FromResult("-");
         Task<string> v6Task = needV6 ? QueryDohAsync("AAAA", AddressFamily.InterNetworkV6) : Task.FromResult("-");
-        await Task.WhenAll(v4Task, v6Task);
+        await Task.WhenAll(v4Task, v6Task).ConfigureAwait(false);
 
         string resV4 = v4Task.Result;
         string resV6 = v6Task.Result;
@@ -240,11 +481,11 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
 
         try
         {
-            using var resp = await apiClient.GetAsync("/connections", ct);
+            using var resp = await apiClient.GetAsync("/connections", ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
-                await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
                 if (doc.RootElement.TryGetProperty("connections", out var connsProp) && connsProp.ValueKind == JsonValueKind.Array)
                 {
                     int len = connsProp.GetArrayLength();
@@ -324,7 +565,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
 
         if (proxyClient is not null && finalHost != "-")
         {
-            var (v4, v6) = await ResolveHostIpsViaProxyAsync(proxyClient, finalHost, nodeName, measureIpMode, measureTimeoutMs, ct);
+            var (v4, v6) = await ResolveHostIpsViaProxyAsync(proxyClient, finalHost, nodeName, measureIpMode, measureTimeoutMs, ct).ConfigureAwait(false);
             bool preferV6 = measureIpMode.Equals("IPV6", StringComparison.OrdinalIgnoreCase);
             if (preferV6)
             {
@@ -342,6 +583,373 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         return (fallbackVer, "-", finalHost);
     }
 
+    private static string ResolvePingTargetUrl(string? rawUrl) =>
+        Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed) && parsed.Scheme is "http" or "https"
+            ? parsed.ToString()
+            : "http://www.gstatic.com/generate_204";
+
+    private static string FormatPingDetail(string mode, bool ok4, double ms4, bool ok6, double ms6)
+    {
+        var loc = LocalizationService.Instance;
+        return mode switch
+        {
+            "IPV4" => $"IPv4: {ms4:F0}ms",
+            "IPV6" => $"IPv6: {ms6:F0}ms",
+            _ when ok4 && ok6 => loc.Format("Detail_DualOkFmt", ms4, ms6),
+            _ when ok4 => loc.Format("Detail_DualV4OnlyFmt", ms4),
+            _ => loc.Format("Detail_DualV6OnlyFmt", ms6)
+        };
+    }
+
+    private static async Task<(bool Ok, double Ms)> ProbePingTargetAsync(
+        HttpClient proxyClient,
+        Uri uri,
+        string hostHeader,
+        string? ipStr,
+        bool isV6,
+        int timeoutMs,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeoutMs);
+        try
+        {
+            string reqUrl = uri.ToString();
+            if (!string.IsNullOrEmpty(ipStr) && ipStr != "-"
+                && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+            {
+                var builder = new UriBuilder(uri) { Host = isV6 ? $"[{ipStr}]" : ipStr };
+                reqUrl = builder.Uri.ToString();
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Get, reqUrl);
+            req.Headers.Host = hostHeader;
+
+            var sw = Stopwatch.StartNew();
+            using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            double ms = sw.Elapsed.TotalMilliseconds;
+            int code = (int)resp.StatusCode;
+            return (code is >= 200 and <= 399, Math.Round(ms, 0));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return (false, 0);
+        }
+    }
+
+    private static async Task<(bool Ok, double Ms)> ProbeHeadersLatencyAsync(
+        HttpClient proxyClient,
+        string url,
+        int timeoutMs,
+        CancellationToken ct,
+        bool useHead = false)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeoutMs);
+        try
+        {
+            using var req = new HttpRequestMessage(useHead ? HttpMethod.Head : HttpMethod.Get, url);
+            var sw = Stopwatch.StartNew();
+            using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            double ms = sw.Elapsed.TotalMilliseconds;
+            int code = (int)resp.StatusCode;
+            return (code is >= 200 and < 500, Math.Round(ms, 0));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return (false, 0);
+        }
+    }
+
+    private static bool IsValidProbeHost(string? host)
+        => !string.IsNullOrWhiteSpace(host)
+           && host != "-"
+           && !host.Contains(' ')
+           && Uri.CheckHostName(host.Trim('[', ']')) != UriHostNameType.Unknown;
+
+    private static (string Url, bool UseHead) ResolveCalibrationProbeTarget(
+        string modeTag,
+        string? rawUrl,
+        string? existingHost,
+        int subOrder)
+    {
+        string trimmed = rawUrl?.Trim() ?? "";
+        string? cleanHost = IsValidProbeHost(existingHost) ? existingHost!.Trim() : null;
+
+        switch (modeTag)
+        {
+            case "YT_REGION":
+                return (string.IsNullOrEmpty(trimmed) ? "https://music.youtube.com/" : trimmed, false);
+
+            case "GEMINI":
+                return (string.IsNullOrEmpty(trimmed) ? "https://gemini.google.com/" : trimmed, false);
+
+            case "ANTIGRAVITY":
+                return (string.IsNullOrEmpty(trimmed) ? "https://antigravity.google/" : trimmed, false);
+
+            case "YT_SPEED":
+                // SABR/WebView の起動遅延を除外し、実測した YouTube CDN（または youtube.com）の純粋な応答時間を 0B の /generate_204 で計測
+                return (cleanHost is not null ? $"https://{cleanHost}/generate_204" : "https://www.youtube.com/generate_204", false);
+
+            case "GOOGLE_SPEED":
+                if (string.IsNullOrEmpty(trimmed) || trimmed.TrimEnd('/').Equals("https://www.google.com", StringComparison.OrdinalIgnoreCase))
+                    return ("https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe", true);
+                return (trimmed, true);
+
+            case "GITHUB":
+                // リダイレクトによる二重 RTT を避けるため、実測済み最終ホスト（release-assets 等）があればそこへ直接 HEAD
+                if (cleanHost is not null)
+                    return ($"https://{cleanHost}/", true);
+                return (string.IsNullOrEmpty(trimmed) ? "https://github.com/" : trimmed, true);
+
+            case "CLOUDFLARE":
+                if (string.IsNullOrEmpty(trimmed) || trimmed.Contains("speed.cloudflare.com/__down", StringComparison.OrdinalIgnoreCase))
+                    return ("https://speed.cloudflare.com/__down?bytes=0", false);
+                return (trimmed, true);
+
+            case "TWITTER":
+                return subOrder switch
+                {
+                    1 => (cleanHost is not null ? $"https://{cleanHost}/" : "https://pbs.twimg.com/", true),
+                    2 => (cleanHost is not null ? $"https://{cleanHost}/" : "https://video.twimg.com/", true),
+                    _ => ("https://x.com/robots.txt", true)
+                };
+
+            case "TELEGRAM":
+                // MTProto ログイン時間を除外し、Telegram 公式エンドポイントへの軽量 HEAD で応答時間を再計測
+                return ("https://api.telegram.org/", true);
+
+            case "CUSTOM_URL":
+                if (Uri.TryCreate(trimmed, UriKind.Absolute, out var customUri)
+                    && (customUri.Scheme == Uri.UriSchemeHttp || customUri.Scheme == Uri.UriSchemeHttps))
+                {
+                    if (cleanHost is not null && !cleanHost.Equals(customUri.Host, StringComparison.OrdinalIgnoreCase))
+                        return ($"{customUri.Scheme}://{cleanHost}/", true);
+                    return (trimmed, true);
+                }
+                return cleanHost is not null ? ($"https://{cleanHost}/", true) : ("", true);
+
+            default:
+                return ("", false);
+        }
+    }
+
+    /// <summary>
+    /// フェーズ 2: 異常値・高遅延・片側タイムアウト・DEAD と判定された項目だけを静穏環境で 1 回だけピンポイント再計測する。
+    /// 1 回の再計測でも高遅延またはタイムアウトの場合はリトライせず即スキップして時間を節約する。
+    /// </summary>
+    public static async Task<LatencyCalibrationUpdate?> RecalibrateLatencyAsync(
+        string modeTag,
+        string? rawUrl,
+        string measureIpMode,
+        int measureTimeoutMs,
+        string existingIpv4,
+        double? existingIpv4Ms,
+        string existingIpv6,
+        double? existingIpv6Ms,
+        HttpClient proxyClient,
+        CancellationToken ct,
+        bool recalibrateV4 = true,
+        bool recalibrateV6 = true,
+        string? existingHost = null,
+        int subOrder = 0,
+        string? nodeName = null,
+        bool isDeadRetry = false)
+    {
+        int maxTimeoutMs = Math.Max(500, measureTimeoutMs);
+        string mode = measureIpMode.ToUpperInvariant();
+
+        // 既存値がある場合は「既存値より改善するか」の確認のみが目的なため、既存値+200ms（上限 2.5 秒）を超えたら即見切る。
+        // 既存値がない場合（片側タイムアウト / DEAD 救済）も上限 2.5 秒で 1 回だけ試行し、ダメなら即スキップ。
+        int ComputeCalTimeout(double? existingMs)
+        {
+            int capMs = Math.Min(2500, maxTimeoutMs);
+            if (!existingMs.HasValue) return Math.Clamp(capMs, 1000, maxTimeoutMs);
+            int adaptive = (int)Math.Ceiling(existingMs.Value) + 200;
+            return Math.Clamp(Math.Min(adaptive, capMs), 1000, maxTimeoutMs);
+        }
+
+        if (modeTag == "PING_204")
+        {
+            string targetUrl = ResolvePingTargetUrl(rawUrl);
+            var uri = new Uri(targetUrl);
+            string origHost = uri.Host;
+            string hostHeader = uri.IsDefaultPort ? origHost : $"{origHost}:{uri.Port}";
+
+            string? v4IpArg = existingIpv4 is not ("" or "-") ? existingIpv4 : null;
+            string? v6IpArg = existingIpv6 is not ("" or "-") ? existingIpv6 : null;
+
+            // 片側タイムアウトや DEAD 救済で IP が未解決の場合、キャッシュ確認→必要なら短縮タイムアウトで DoH 再解決する
+            bool needResolveV4 = recalibrateV4 && v4IpArg is null;
+            bool needResolveV6 = recalibrateV6 && v6IpArg is null;
+            if ((needResolveV4 || needResolveV6) && !string.IsNullOrEmpty(nodeName))
+            {
+                string resolveMode = (needResolveV4, needResolveV6) switch
+                {
+                    (true, true) => mode,
+                    (true, false) => "IPV4",
+                    _ => "IPV6"
+                };
+                int dohTimeout = Math.Min(maxTimeoutMs, 2000);
+                var (resolvedV4, resolvedV6) = await ResolveHostIpsViaProxyAsync(
+                    proxyClient, origHost, nodeName, mode, dohTimeout, ct, bypassCache: false).ConfigureAwait(false);
+
+                if (needResolveV4 && resolvedV4 is not ("" or "-")) v4IpArg = resolvedV4;
+                if (needResolveV6 && resolvedV6 is not ("" or "-")) v6IpArg = resolvedV6;
+
+                // キャッシュに "-" が残っていた場合のみバイパスして 1 回だけ再解決を試みる
+                bool stillMissingV4 = needResolveV4 && v4IpArg is null;
+                bool stillMissingV6 = needResolveV6 && v6IpArg is null;
+                if (stillMissingV4 || stillMissingV6)
+                {
+                    string retryMode = (stillMissingV4, stillMissingV6) switch
+                    {
+                        (true, true) => resolveMode,
+                        (true, false) => "IPV4",
+                        _ => "IPV6"
+                    };
+                    var (r4, r6) = await ResolveHostIpsViaProxyAsync(
+                        proxyClient, origHost, nodeName, retryMode, dohTimeout, ct, bypassCache: true).ConfigureAwait(false);
+                    if (stillMissingV4 && r4 is not ("" or "-")) v4IpArg = r4;
+                    if (stillMissingV6 && r6 is not ("" or "-")) v6IpArg = r6;
+                }
+            }
+
+            double? bestV4 = existingIpv4Ms;
+            double? bestV6 = existingIpv6Ms;
+            string? updatedV4Ip = null;
+            string? updatedV6Ip = null;
+            string? updatedV4Host = null;
+            string? updatedV6Host = null;
+            bool updated = false;
+
+            if (recalibrateV4 && (v4IpArg is not null || !existingIpv4Ms.HasValue))
+            {
+                int v4Timeout = ComputeCalTimeout(existingIpv4Ms);
+                var (ok, ms) = await ProbePingTargetAsync(proxyClient, uri, hostHeader, v4IpArg, isV6: false, v4Timeout, ct).ConfigureAwait(false);
+                if (ok && (!existingIpv4Ms.HasValue || ms < existingIpv4Ms.Value))
+                {
+                    bestV4 = ms;
+                    if (v4IpArg is not null && existingIpv4 is "" or "-") updatedV4Ip = v4IpArg;
+                    if (!existingIpv4Ms.HasValue) updatedV4Host = origHost;
+                    updated = true;
+                }
+            }
+
+            if (recalibrateV6 && (v6IpArg is not null || !existingIpv6Ms.HasValue))
+            {
+                int v6Timeout = ComputeCalTimeout(existingIpv6Ms);
+                var (ok, ms) = await ProbePingTargetAsync(proxyClient, uri, hostHeader, v6IpArg, isV6: true, v6Timeout, ct).ConfigureAwait(false);
+                if (ok && (!existingIpv6Ms.HasValue || ms < existingIpv6Ms.Value))
+                {
+                    bestV6 = ms;
+                    if (v6IpArg is not null && existingIpv6 is "" or "-") updatedV6Ip = v6IpArg;
+                    if (!existingIpv6Ms.HasValue) updatedV6Host = origHost;
+                    updated = true;
+                }
+            }
+
+            if (!updated) return null;
+
+            string? recoveredRegion = null;
+            if (isDeadRetry)
+            {
+                if (!string.IsNullOrEmpty(nodeName) && NodeRegionStore.TryGetRegionCode(nodeName, out string? storedReg) && storedReg is not null)
+                {
+                    recoveredRegion = storedReg;
+                }
+                else
+                {
+                    using var regCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    regCts.CancelAfter(Math.Min(maxTimeoutMs, 1800));
+                    try
+                    {
+                        string reg = await LookupNodeExitCountryAsync(proxyClient, mode, 1800, regCts.Token).ConfigureAwait(false);
+                        if (reg != "-") recoveredRegion = reg;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch { }
+                }
+            }
+
+            string detail = FormatPingDetail(
+                mode,
+                bestV4.HasValue, bestV4 ?? 0,
+                bestV6.HasValue, bestV6 ?? 0);
+            return new LatencyCalibrationUpdate(
+                bestV4,
+                bestV6,
+                detail,
+                Ipv4: updatedV4Ip,
+                Ipv6: updatedV6Ip,
+                Ipv4Host: updatedV4Host,
+                Ipv6Host: updatedV6Host,
+                UpdatedStatus: isDeadRetry ? "OK" : null,
+                UpdatedRegionCode: recoveredRegion,
+                UpdatedTotalMb: isDeadRetry ? 0.001 : null);
+        }
+
+        // 並列チェック系（YT_REGION / GEMINI / ANTIGRAVITY）で DEAD だった行は 1 回だけ短縮タイムアウトで再チェックし、復旧時のみ反映
+        if (isDeadRetry && modeTag is "YT_REGION" or "GEMINI" or "ANTIGRAVITY")
+        {
+            int retryTimeoutMs = Math.Clamp(Math.Min(maxTimeoutMs, 3000), 1200, maxTimeoutMs);
+            var tempRow = new MeasureResult
+            {
+                Node = nodeName ?? "",
+                Status = "DEAD"
+            };
+            switch (modeTag)
+            {
+                case "YT_REGION":
+                    await CheckYouTubeRegionAsync(tempRow, proxyClient, rawUrl, measureIpMode, retryTimeoutMs, ct).ConfigureAwait(false);
+                    break;
+                case "GEMINI":
+                    await CheckGeminiUnlockAsync(tempRow, proxyClient, rawUrl, measureIpMode, retryTimeoutMs, ct).ConfigureAwait(false);
+                    break;
+                case "ANTIGRAVITY":
+                    await CheckAntigravityUnlockAsync(tempRow, proxyClient, rawUrl, measureIpMode, retryTimeoutMs, ct).ConfigureAwait(false);
+                    break;
+            }
+
+            if (tempRow.Status == "DEAD") return null;
+
+            return new LatencyCalibrationUpdate(
+                tempRow.Ipv4LatencyMs,
+                tempRow.Ipv6LatencyMs,
+                tempRow.Detail,
+                Ipv4: tempRow.Ipv4 is not ("" or "-") ? tempRow.Ipv4 : null,
+                Ipv6: tempRow.Ipv6 is not ("" or "-") ? tempRow.Ipv6 : null,
+                Ipv4Host: tempRow.Ipv4Host is not ("" or "-") ? tempRow.Ipv4Host : null,
+                Ipv6Host: tempRow.Ipv6Host is not ("" or "-") ? tempRow.Ipv6Host : null,
+                UpdatedStatus: tempRow.Status,
+                UpdatedRegionCode: tempRow.RegionCode is not ("" or "-") ? tempRow.RegionCode : null,
+                UpdatedTotalMb: tempRow.TotalMb);
+        }
+
+        var (url, useHead) = ResolveCalibrationProbeTarget(modeTag, rawUrl, existingHost, subOrder);
+        if (string.IsNullOrEmpty(url)) return null;
+
+        double? refExisting = (recalibrateV4 ? existingIpv4Ms : null) ?? (recalibrateV6 ? existingIpv6Ms : null) ?? existingIpv4Ms ?? existingIpv6Ms;
+        int probeTimeout = ComputeCalTimeout(refExisting);
+        var (probeOk, quietMs) = await ProbeHeadersLatencyAsync(proxyClient, url, probeTimeout, ct, useHead).ConfigureAwait(false);
+        if (!probeOk) return null;
+
+        double? newV4 = recalibrateV4 && existingIpv4Ms.HasValue && quietMs < existingIpv4Ms.Value ? quietMs : null;
+        double? newV6 = recalibrateV6 && existingIpv6Ms.HasValue && quietMs < existingIpv6Ms.Value ? quietMs : null;
+        if (!newV4.HasValue && !newV6.HasValue)
+            return null;
+
+        return new LatencyCalibrationUpdate(newV4, newV6, UpdatedDetail: null);
+    }
+
     public static async Task CheckGstaticPingEndpointAsync(
         MeasureResult row,
         HttpClient proxyClient,
@@ -351,9 +959,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         CancellationToken ct)
     {
         var loc = LocalizationService.Instance;
-        string targetUrl = Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed) && parsed.Scheme is "http" or "https"
-            ? parsed.ToString()
-            : "http://www.gstatic.com/generate_204";
+        string targetUrl = ResolvePingTargetUrl(rawUrl);
 
         var uri = new Uri(targetUrl);
         string origHost = uri.Host;
@@ -361,80 +967,67 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         string mode = measureIpMode.ToUpperInvariant();
         int timeoutMs = Math.Max(500, measureTimeoutMs);
 
-        var (v4Ip, v6Ip) = await ResolveHostIpsViaProxyAsync(proxyClient, origHost, row.Node, mode, measureTimeoutMs, ct);
+        // DoH 解決と出口国取得を Ping 計測前に並列実行して待ち時間を重複解消する（出口国取得は全体上限 2.5 秒でキャップし Ping 本体の開始遅延を防ぐ）
+        using var exitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int exitTimeoutMs = Math.Min(timeoutMs, 2500);
+        exitCts.CancelAfter(exitTimeoutMs);
+        Task<string> exitCountryTask = LookupNodeExitCountryAsync(proxyClient, mode, exitTimeoutMs, exitCts.Token);
 
-        async Task<(bool Ok, double Ms)> ProbeIpAsync(string ipStr, bool isV6)
+        var (v4Ip, v6Ip) = await ResolveHostIpsViaProxyAsync(proxyClient, origHost, row.Node, mode, measureTimeoutMs, ct).ConfigureAwait(false);
+
+        string preFetchedCountry = "-";
+        if (v4Ip != "-" || v6Ip != "-")
         {
-            if (string.IsNullOrEmpty(ipStr) || ipStr == "-") return (false, 0);
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
             try
             {
-                string reqUrl = targetUrl;
-                if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    var builder = new UriBuilder(uri) { Host = isV6 ? $"[{ipStr}]" : ipStr };
-                    reqUrl = builder.Uri.ToString();
-                }
-
-                using var req = new HttpRequestMessage(HttpMethod.Get, reqUrl);
-                req.Headers.Host = hostHeader;
-
-                var sw = Stopwatch.StartNew();
-                using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-                double ms = sw.Elapsed.TotalMilliseconds;
-                int code = (int)resp.StatusCode;
-                return (code is >= 200 and <= 399, Math.Round(ms, 0));
+                preFetchedCountry = await exitCountryTask.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                return (false, 0);
-            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { preFetchedCountry = "-"; }
+        }
+        else
+        {
+            // DoH 双方失敗時は出口国取得の長時間フォールバック待ちを打ち切る
+            await exitCts.CancelAsync().ConfigureAwait(false);
+            try { preFetchedCountry = await exitCountryTask.ConfigureAwait(false); } catch { }
         }
 
-        Task<(bool Ok, double Ms)> v4Task = mode != "IPV6" ? ProbeIpAsync(v4Ip, false) : Task.FromResult((false, 0.0));
-        Task<(bool Ok, double Ms)> v6Task = mode != "IPV4" ? ProbeIpAsync(v6Ip, true) : Task.FromResult((false, 0.0));
-        await Task.WhenAll(v4Task, v6Task);
+        // DUAL モードでも同一ノード内の同時競合による遅延膨張を避けるため IPv4 -> IPv6 を順次計測
+        bool ok4 = false;
+        double ms4 = 0;
+        if (mode != "IPV6" && v4Ip is not ("" or "-"))
+            (ok4, ms4) = await ProbePingTargetAsync(proxyClient, uri, hostHeader, v4Ip, isV6: false, timeoutMs, ct).ConfigureAwait(false);
 
-        var (ok4, ms4) = v4Task.Result;
-        var (ok6, ms6) = v6Task.Result;
+        bool ok6 = false;
+        double ms6 = 0;
+        if (mode != "IPV4" && v6Ip is not ("" or "-"))
+            (ok6, ms6) = await ProbePingTargetAsync(proxyClient, uri, hostHeader, v6Ip, isV6: true, timeoutMs, ct).ConfigureAwait(false);
 
         if (!ok4 && !ok6 && v4Ip == "-" && v6Ip == "-")
         {
             // DoH 双方不可時の直接フォールバック
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeoutMs);
-            try
+            var (fbOk, fbMs) = await ProbePingTargetAsync(proxyClient, uri, hostHeader, ipStr: null, isV6: mode == "IPV6", timeoutMs, ct).ConfigureAwait(false);
+            if (fbOk)
             {
-                var sw = Stopwatch.StartNew();
-                using var resp = await proxyClient.GetAsync(targetUrl, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-                double ms = Math.Round(sw.Elapsed.TotalMilliseconds, 0);
-                if ((int)resp.StatusCode is >= 200 and <= 399)
+                row.Status = "OK";
+                row.TotalMb = 0.001;
+                if (mode == "IPV6")
                 {
-                    row.Status = "OK";
-                    row.TotalMb = 0.001;
-                    if (mode == "IPV6")
-                    {
-                        row.Ipv6Host = origHost;
-                        row.Ipv6LatencyMs = ms;
-                        row.Detail = $"IPv6: {ms:F0}ms";
-                    }
-                    else
-                    {
-                        row.Ipv4Host = origHost;
-                        row.Ipv4LatencyMs = ms;
-                        row.Detail = $"IPv4: {ms:F0}ms";
-                    }
-                    row.RegionCode = await LookupNodeExitCountryAsync(proxyClient, mode, measureTimeoutMs, ct);
-                    return;
+                    row.Ipv6Host = origHost;
+                    row.Ipv6LatencyMs = fbMs;
+                    row.Detail = $"IPv6: {fbMs:F0}ms";
                 }
+                else
+                {
+                    row.Ipv4Host = origHost;
+                    row.Ipv4LatencyMs = fbMs;
+                    row.Detail = $"IPv4: {fbMs:F0}ms";
+                }
+                row.RegionCode = preFetchedCountry != "-"
+                    ? preFetchedCountry
+                    : await LookupNodeExitCountryAsync(proxyClient, mode, exitTimeoutMs, ct).ConfigureAwait(false);
+                return;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { }
         }
 
         if (ok4)
@@ -466,16 +1059,8 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
 
         row.Status = "OK";
         row.TotalMb = 0.001;
-        row.Detail = mode switch
-        {
-            "IPV4" => $"IPv4: {ms4:F0}ms",
-            "IPV6" => $"IPv6: {ms6:F0}ms",
-            _ when ok4 && ok6 => loc.Format("Detail_DualOkFmt", ms4, ms6),
-            _ when ok4 => loc.Format("Detail_DualV4OnlyFmt", ms4),
-            _ => loc.Format("Detail_DualV6OnlyFmt", ms6)
-        };
-
-        row.RegionCode = await LookupNodeExitCountryAsync(proxyClient, mode, measureTimeoutMs, ct);
+        row.Detail = FormatPingDetail(mode, ok4, ms4, ok6, ms6);
+        row.RegionCode = preFetchedCountry;
     }
 
     public static async Task CheckYouTubeRegionAsync(
@@ -493,16 +1078,19 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         cts.CancelAfter(timeoutMs);
 
         string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "music.youtube.com";
-        var dohTask = ResolveHostIpsViaProxyAsync(proxyClient, host, row.Node, measureIpMode, measureTimeoutMs, cts.Token);
 
         try
         {
+            // ヘッダ受信時点（TTFB）を DoH 等の補助通信と競合させずに正確に計測
             var sw = Stopwatch.StartNew();
-            using var resp = await proxyClient.GetAsync(url, cts.Token);
+            using var resp = await proxyClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             double ms = Math.Round(sw.Elapsed.TotalMilliseconds, 0);
+
+            // 応答時間計測完了後に本文取得と DoH を並列実行
+            var dohTask = ResolveHostIpsViaProxyAsync(proxyClient, host, row.Node, measureIpMode, measureTimeoutMs, cts.Token);
             int code = (int)resp.StatusCode;
             string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? url;
-            byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
+            byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
             string body = System.Text.Encoding.UTF8.GetString(bodyBytes);
 
             row.TotalMb = Math.Round(bodyBytes.Length / 1048576.0, 2);
@@ -542,7 +1130,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                 row.Detail = loc.Format("Detail_YtRestrictedFmt", code, glDisplay);
             }
 
-            var (v4, v6) = await dohTask;
+            var (v4, v6) = await dohTask.ConfigureAwait(false);
             ApplyProbeIpsAndLatency(row, v4, v6, host, ms, measureIpMode);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -571,16 +1159,18 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         cts.CancelAfter(timeoutMs);
 
         string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "gemini.google.com";
-        var dohTask = ResolveHostIpsViaProxyAsync(proxyClient, host, row.Node, measureIpMode, measureTimeoutMs, cts.Token);
 
         try
         {
+            // ヘッダ受信時点（TTFB）を DoH 等の補助通信と競合させずに正確に計測
             var sw = Stopwatch.StartNew();
-            using var resp = await proxyClient.GetAsync(url, cts.Token);
+            using var resp = await proxyClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             double ms = Math.Round(sw.Elapsed.TotalMilliseconds, 0);
+
+            var dohTask = ResolveHostIpsViaProxyAsync(proxyClient, host, row.Node, measureIpMode, measureTimeoutMs, cts.Token);
             int code = (int)resp.StatusCode;
             string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? url;
-            byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
+            byte[] bodyBytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
             string body = System.Text.Encoding.UTF8.GetString(bodyBytes);
 
             row.TotalMb = Math.Round(bodyBytes.Length / 1048576.0, 2);
@@ -616,7 +1206,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                 row.Detail = loc.Format("Detail_GemUndeterminedFmt", countryDisplay, code);
             }
 
-            var (v4, v6) = await dohTask;
+            var (v4, v6) = await dohTask.ConfigureAwait(false);
             ApplyProbeIpsAndLatency(row, v4, v6, host, ms, measureIpMode);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -645,21 +1235,42 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         cts.CancelAfter(timeoutMs);
 
         string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "antigravity.google";
+
+        // まずメインエンドポイントのヘッダ応答時間（TTFB）を他タスクと競合させずに単独計測
+        HttpResponseMessage? mainResp = null;
+        double mainMs = 0;
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            mainResp = await proxyClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            mainMs = Math.Round(sw.Elapsed.TotalMilliseconds, 0);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            row.Status = "DEAD";
+            row.Detail = loc.Get("Detail_ConnTimeout");
+            return;
+        }
+
         var dohTask = ResolveHostIpsViaProxyAsync(proxyClient, host, row.Node, measureIpMode, measureTimeoutMs, cts.Token);
 
-        async Task<(bool Reachable, int Code, string FinalUrl, string Body, int Bytes, double Ms)> FetchMainAsync()
+        async Task<(bool Reachable, int Code, string FinalUrl, string Body, int Bytes)> ReadMainBodyAsync(HttpResponseMessage resp)
         {
-            try
+            using (resp)
             {
-                var sw = Stopwatch.StartNew();
-                using var resp = await proxyClient.GetAsync(url, cts.Token);
-                double ms = Math.Round(sw.Elapsed.TotalMilliseconds, 0);
-                string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? url;
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
-                return (true, (int)resp.StatusCode, finalUrl, System.Text.Encoding.UTF8.GetString(bytes), bytes.Length, ms);
+                try
+                {
+                    string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? url;
+                    byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+                    return (true, (int)resp.StatusCode, finalUrl, System.Text.Encoding.UTF8.GetString(bytes), bytes.Length);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { return (false, 0, url, "", 0); }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { return (false, 0, url, "", 0, 0); }
         }
 
         async Task<(bool Reachable, int Code, string Body)> FetchCloudCodeApiAsync(string endpointUrl)
@@ -670,9 +1281,9 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                 {
                     Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json")
                 };
-                using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                using var resp = await proxyClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
                 int code = (int)resp.StatusCode;
-                string body = code is 400 or 403 ? await resp.Content.ReadAsStringAsync(cts.Token) : "";
+                string body = code is 400 or 403 ? await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false) : "";
                 return (true, code, body);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -683,9 +1294,9 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         {
             try
             {
-                using var resp = await proxyClient.GetAsync("https://gemini.google.com/", cts.Token);
+                using var resp = await proxyClient.GetAsync("https://gemini.google.com/", cts.Token).ConfigureAwait(false);
                 string finalUrl = resp.RequestMessage?.RequestUri?.ToString() ?? "";
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
+                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
                 string body = System.Text.Encoding.UTF8.GetString(bytes);
                 return (ExtractGeminiCountryCode(body), finalUrl, bytes.Length);
             }
@@ -698,8 +1309,8 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         {
             try
             {
-                using var resp = await proxyClient.GetAsync("https://www.youtube.com/premium", cts.Token);
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token);
+                using var resp = await proxyClient.GetAsync("https://www.youtube.com/premium", cts.Token).ConfigureAwait(false);
+                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
                 string body = System.Text.Encoding.UTF8.GetString(bytes);
 
                 // countryCode を最優先（INNERTUBE_CONTEXT_GL は非対応時にフォールバック "US" になりやすい）
@@ -732,15 +1343,16 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
             catch { return ("", false, 0); }
         }
 
-        var t1 = FetchMainAsync();
+        var t1 = ReadMainBodyAsync(mainResp);
         var t2 = FetchCloudCodeApiAsync("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
         var t3 = FetchCloudCodeApiAsync("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
         var t4 = FetchGeminiCountryAsync();
         var t5 = FetchGoogleGeoCountryAsync();
         var t6 = LookupNodeExitCountryAsync(proxyClient, measureIpMode, measureTimeoutMs, cts.Token);
-        await Task.WhenAll(t1, t2, t3, t4, t5, t6);
+        await Task.WhenAll(t1, t2, t3, t4, t5, t6).ConfigureAwait(false);
 
-        var (Reachable, Code, FinalUrl, Body, Bytes, Ms) = t1.Result;
+        var (Reachable, Code, FinalUrl, Body, Bytes) = t1.Result;
+        double Ms = mainMs;
         var dailyApi = t2.Result;
         var prodApi = t3.Result;
         var gem = t4.Result;
@@ -850,7 +1462,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
             row.Detail = loc.Format("Detail_AgUndeterminedFmt", BuildRegionDetailLabel(), Code);
         }
 
-        var (v4, v6) = await dohTask;
+        var (v4, v6) = await dohTask.ConfigureAwait(false);
         ApplyProbeIpsAndLatency(row, v4, v6, host, Ms, measureIpMode);
     }
 
@@ -904,9 +1516,15 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         if (v4 == "-" && v6 == "-")
         {
             if (measureIpMode.Equals("IPV6", StringComparison.OrdinalIgnoreCase))
+            {
                 row.Ipv6Host = host;
+                if (ms > 0) row.Ipv6LatencyMs = ms;
+            }
             else
+            {
                 row.Ipv4Host = host;
+                if (ms > 0) row.Ipv4LatencyMs = ms;
+            }
             return;
         }
 

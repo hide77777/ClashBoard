@@ -33,10 +33,38 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
     ];
 
     private readonly AutoMonitorMihomoService _mihomo = mihomo;
-    private readonly HttpClient _serialClient = CreateProxyClient(AutoMonitorMihomoService.SerialMixedPort, TimeSpan.FromSeconds(10));
+    private readonly Lock _serialClientLock = new();
+    private HttpClient? _serialClient;
+    private string _serialClientHost = "";
+    private int _serialClientPort;
 
-    private static HttpClient CreateProxyClient(int port, TimeSpan timeout)
-        => MihomoHttpHelper.CreateProxyClient(port, timeout, ignoreSslErrors: true);
+    private HttpClient GetSerialClient()
+    {
+        string host = _mihomo.ProxyHost;
+        int port = AutoMonitorMihomoService.SerialMixedPort;
+        lock (_serialClientLock)
+        {
+            if (_serialClient is not null
+                && _serialClientPort == port
+                && string.Equals(_serialClientHost, host, StringComparison.OrdinalIgnoreCase))
+                return _serialClient;
+
+            var prev = _serialClient;
+            _serialClient = CreateProxyClient(port, TimeSpan.FromSeconds(10), host);
+            _serialClientHost = host;
+            _serialClientPort = port;
+            try { prev?.Dispose(); } catch { }
+            return _serialClient;
+        }
+    }
+
+    private static HttpClient CreateProxyClient(int port, TimeSpan timeout, string host)
+        => MihomoHttpHelper.CreateProxyClient(
+            port,
+            timeout,
+            disableConnectionPooling: true,
+            ignoreSslErrors: true,
+            host: host);
 
     private static List<(HttpMethod Method, string Url, bool IsBaseGstatic)> GetEndpointsForGroup(string groupName)
     {
@@ -109,16 +137,21 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         CancellationToken ct)
     {
         string group = $"MON_GROUP_{workerSlot}";
-        bool switched = await _mihomo.SwitchGroupNodeAsync(group, localNodeName, ct);
+        bool switched = await _mihomo.SwitchGroupNodeAsync(group, localNodeName, ct).ConfigureAwait(false);
         if (!switched)
             return new MonitorProbeOutcome("DEAD", null, 0);
 
-        await Task.Delay(25, ct);
+        await Task.Delay(15, ct).ConfigureAwait(false);
         var endpoints = GetEndpointsForGroup(groupName);
         bool isServiceSpecific = !endpoints.Any(e => e.Url.Contains("cloudflare", StringComparison.OrdinalIgnoreCase));
 
-        var tasks = endpoints.Select(ep => ProbeSingleEndpointAsync(workerClient, ep.Method, ep.Url, timeoutMs, ct)).ToArray();
-        var results = await Task.WhenAll(tasks);
+        // 同一ノード上で複数エンドポイントを同時発射すると帯域・接続競合で遅延が膨張するため順次計測する
+        var results = new (bool Success, double? LatencyMs)[endpoints.Count];
+        for (int i = 0; i < endpoints.Count; i++)
+        {
+            var ep = endpoints[i];
+            results[i] = await ProbeSingleEndpointAsync(workerClient, ep.Method, ep.Url, timeoutMs, ct).ConfigureAwait(false);
+        }
 
         double trafficMb = results.Length * 0.0025; // 約 2.5 KB / 拠点
         bool gstaticOk = results[0].Success;
@@ -132,10 +165,11 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
             return new MonitorProbeOutcome("SERVICE_NG", results[0].LatencyMs, trafficMb);
 
         var okLatencies = results.Where(r => r.Success && r.LatencyMs.HasValue).Select(r => r.LatencyMs!.Value).ToList();
-        double avgMs = okLatencies.Count > 0 ? okLatencies.Average() : timeoutMs;
+        // gstatic（軽量 HTTP 204）とサービス HTTPS の平均だと TLS オーバーヘッドが混ざるため、実測の代表値として最小値を採用
+        double repMs = okLatencies.Count > 0 ? okLatencies.Min() : timeoutMs;
 
-        string state = avgMs > maxLatencyMs ? "HIGH_LATENCY" : "OK";
-        return new MonitorProbeOutcome(state, Math.Round(avgMs, 0), trafficMb);
+        string state = repMs > maxLatencyMs ? "HIGH_LATENCY" : "OK";
+        return new MonitorProbeOutcome(state, Math.Round(repMs, 0), trafficMb);
     }
 
     private static async Task<(bool Success, double? LatencyMs)> ProbeSingleEndpointAsync(
@@ -152,7 +186,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         try
         {
             using var req = new HttpRequestMessage(method, url);
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             sw.Stop();
             int code = (int)resp.StatusCode;
             if (code is >= 200 and < 500)
@@ -177,21 +211,24 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         if (localNodes.Count == 0 || !_mihomo.IsRunning)
             return [with(results)];
 
-        int concurrency = Math.Clamp(Math.Min(maxConcurrency, localNodes.Count), 1, AutoMonitorMihomoService.MaxWorkers);
+        // 監視用バッチ計測も過剰並列による遅延膨張を防ぐため上限 8 に抑制
+        int cappedMax = Math.Min(maxConcurrency, 8);
+        int concurrency = Math.Clamp(Math.Min(cappedMax, localNodes.Count), 1, AutoMonitorMihomoService.MaxWorkers);
         var slots = new ConcurrentQueue<int>();
         var clients = new HttpClient[concurrency];
+        string proxyHost = _mihomo.ProxyHost;
         for (int i = 0; i < concurrency; i++)
         {
             slots.Enqueue(i);
-            clients[i] = CreateProxyClient(AutoMonitorMihomoService.WorkerBasePort + i, TimeSpan.FromMilliseconds(Math.Max(1500, timeoutMs + 500)));
+            clients[i] = CreateProxyClient(AutoMonitorMihomoService.WorkerBasePort + i, TimeSpan.FromMilliseconds(Math.Max(1500, timeoutMs + 500)), proxyHost);
         }
 
         using var sem = new SemaphoreSlim(concurrency);
         try
         {
-            var tasks = localNodes.Select(async node =>
+            var tasks = localNodes.Select(node => Task.Run(async () =>
             {
-                await sem.WaitAsync(ct);
+                await sem.WaitAsync(ct).ConfigureAwait(false);
                 if (!slots.TryDequeue(out int slot))
                 {
                     sem.Release();
@@ -199,7 +236,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                 }
                 try
                 {
-                    var outcome = await ProbeNodeViaWorkerAsync(slot, clients[slot], groupName, node, timeoutMs, maxLatencyMs, ct);
+                    var outcome = await ProbeNodeViaWorkerAsync(slot, clients[slot], groupName, node, timeoutMs, maxLatencyMs, ct).ConfigureAwait(false);
                     results[node] = outcome;
                 }
                 catch
@@ -211,9 +248,9 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
                     slots.Enqueue(slot);
                     sem.Release();
                 }
-            });
+            }, ct));
 
-            await Task.WhenAll(tasks);
+            await Task.WhenAll(tasks).ConfigureAwait(false);
         }
         finally
         {
@@ -249,7 +286,7 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            using var resp = await _serialClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            using var resp = await GetSerialClient().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             if ((int)resp.StatusCode is < 200 or >= 400)
                 return new MicroSpeedOutcome(false, null, 0, 0);
 
@@ -294,8 +331,17 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
             using var resp = await client.SendAsync(req, cts.Token);
             string html = await resp.Content.ReadAsStringAsync(cts.Token);
             var m = YtCountryRegex.Match(html);
-            if (m.Success) return m.Groups[1].Value.ToUpperInvariant();
-            if (html.Contains("YouTube Premium is not available", StringComparison.OrdinalIgnoreCase)) return "CN";
+            if (m.Success)
+            {
+                string code = m.Groups[1].Value.ToUpperInvariant();
+                NodeRegionStore.UpdateRegion(localNode, code);
+                return code;
+            }
+            if (html.Contains("YouTube Premium is not available", StringComparison.OrdinalIgnoreCase))
+            {
+                NodeRegionStore.UpdateRegion(localNode, "CN");
+                return "CN";
+            }
             return "";
         }
         catch
@@ -333,7 +379,11 @@ with(StringComparer.OrdinalIgnoreCase),         "CN", "CHN", "RU", "RUS", "BY", 
 
     public void Dispose()
     {
-        _serialClient.Dispose();
+        lock (_serialClientLock)
+        {
+            _serialClient?.Dispose();
+            _serialClient = null;
+        }
     }
 }
 

@@ -1,8 +1,11 @@
 ﻿using System;
 using System.Runtime.InteropServices;
+using MC2CheckerGui.Services;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.UI;
 using WinRT.Interop;
@@ -86,9 +89,37 @@ public static partial class DarkWindowHelper
         });
     }
 
+    /// <summary>現在のアプリ言語に応じた BCP-47 言語タグを適用し、WinUI のデフォルトフォントを言語別に切り替える</summary>
+    public static void ApplyLanguageFont(FrameworkElement element)
+    {
+        string langTag = LocalizationService.Instance.LanguageTag;
+        if (!string.Equals(element.Language, langTag, StringComparison.OrdinalIgnoreCase))
+            element.Language = langTag;
+
+        // 言語別の既定フォントファミリーをルート要素へ反映し、既存描画テキストへも即座に切り替える
+        string fontFamilyName = LocalizationService.Instance.CurrentLanguage switch
+        {
+            "en" => "Segoe UI",
+            "zh" => "Microsoft YaHei UI",
+            _ => "Yu Gothic UI"
+        };
+
+        var font = new FontFamily(fontFamilyName);
+        if (element is Control control && !string.Equals(control.FontFamily?.Source, fontFamilyName, StringComparison.OrdinalIgnoreCase))
+        {
+            control.FontFamily = font;
+        }
+
+        if (Application.Current?.Resources is { } resources)
+        {
+            resources["ContentControlThemeFontFamily"] = font;
+        }
+    }
+
     /// <summary>独立ウィンドウにダークタイトルバーと初期サイズ・表示位置をまとめて適用する</summary>
     public static void InitializeDarkWindow(Window window, FrameworkElement rootContent, double width, double height, Window? ownerWindow = null)
     {
+        ApplyLanguageFont(rootContent);
         AttachDarkChromeAndPreventFlash(window, rootContent);
         RestoreBoundsIfValid(window, width, height, null, null, false);
         if (ownerWindow is not null)

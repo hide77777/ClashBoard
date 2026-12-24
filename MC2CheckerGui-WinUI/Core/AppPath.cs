@@ -14,6 +14,8 @@ public static class AppPaths
     public static string LogsDir => Path.Combine(BaseDir, "logs");
     public static string ToolsDir => Path.Combine(BaseDir, "tools");
     public static string DefaultMihomoExe => Path.Combine(ToolsDir, "mihomo.exe");
+    public static string CheckerRuntimeCacheDir => Path.Combine(ToolsDir, "runtime_cache");
+    public static string CheckerMihomoExe => Path.Combine(CheckerRuntimeCacheDir, "mihomo_checker.exe");
     public static string MonitorRuntimeCacheDir => Path.Combine(ToolsDir, "monitor_runtime_cache");
     public static string MonitorMihomoExe => Path.Combine(MonitorRuntimeCacheDir, "mihomo_monitor.exe");
     public static string RemoteEditDir => Path.Combine(ToolsDir, "remote_edit");

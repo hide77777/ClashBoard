@@ -11,6 +11,7 @@ using MC2CheckerGui.ViewModels;
 using MC2CheckerGui_WinUI.Views;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -18,6 +19,7 @@ using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation;
 using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
@@ -30,6 +32,7 @@ public sealed partial class MainWindow : Window
     public MainViewModel ViewModel { get; }
     public ConnectionsViewModel ConnectionsViewModel { get; }
     public AutoMonitorService AutoMonitorService { get; }
+    public RulesetSchedulerService RulesetSchedulerService { get; }
     private readonly RouterSshService _sshService = new();
     private RulesetDialog? _rulesetDialog;
     private bool _suppressUiEvents;
@@ -46,6 +49,171 @@ public sealed partial class MainWindow : Window
     private double _dragStartPoint;
     private double _dragStartPrimarySize;
     private double _dragStartSecondarySize;
+
+    private sealed class ListEdgeScrollPin(ListView listView, Microsoft.UI.Dispatching.DispatcherQueue dispatcher)
+    {
+        private enum EdgeMode { None, Top, Bottom }
+
+        private const long UserScrollWindowMs = 800;
+        private ScrollViewer? _scrollViewer;
+        private bool _eventsAttached;
+        private bool _isRestoring;
+        private bool _isPointerPressed;
+        private long _lastUserInputTick;
+        private long _restoreVersion;
+        private EdgeMode _edgeMode = EdgeMode.Top;
+
+        private bool IsUserScrollingActive()
+            => _isPointerPressed || Environment.TickCount64 - _lastUserInputTick < UserScrollWindowMs;
+
+        public void Attach()
+        {
+            listView.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) =>
+            {
+                _lastUserInputTick = Environment.TickCount64;
+                _restoreVersion++;
+            }), true);
+            listView.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) =>
+            {
+                _lastUserInputTick = Environment.TickCount64;
+                _restoreVersion++;
+                _isPointerPressed = true;
+            }), true);
+            listView.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) =>
+            {
+                _lastUserInputTick = Environment.TickCount64;
+                _isPointerPressed = false;
+            }), true);
+            listView.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) =>
+            {
+                _isPointerPressed = false;
+            }), true);
+            EnsureScrollViewer();
+        }
+
+        private void EnsureScrollViewer()
+        {
+            if (_scrollViewer is not null) return;
+            _scrollViewer = FindDescendantScrollViewer(listView);
+            if (_scrollViewer is not null && !_eventsAttached)
+            {
+                _eventsAttached = true;
+                UpdateEdgeMode(_scrollViewer.VerticalOffset);
+                _scrollViewer.ViewChanged += OnViewChanged;
+            }
+        }
+
+        private static ScrollViewer? FindDescendantScrollViewer(DependencyObject root)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is ScrollViewer sv) return sv;
+                var found = FindDescendantScrollViewer(child);
+                if (found is not null) return found;
+            }
+            return null;
+        }
+
+        private void UpdateEdgeMode(double current)
+        {
+            if (_scrollViewer is null) return;
+            double maxScroll = Math.Max(0, _scrollViewer.ScrollableHeight);
+            if (current <= 1.0)
+                _edgeMode = EdgeMode.Top;
+            else if (maxScroll > 0 && current >= maxScroll - 1.5)
+                _edgeMode = EdgeMode.Bottom;
+            else
+                _edgeMode = EdgeMode.None;
+        }
+
+        private double? ResolveEdgeTarget()
+        {
+            if (_scrollViewer is null) return null;
+            return _edgeMode switch
+            {
+                EdgeMode.Top => 0,
+                EdgeMode.Bottom => Math.Max(0, _scrollViewer.ScrollableHeight),
+                _ => null
+            };
+        }
+
+        private void OnViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+        {
+            if (_scrollViewer is null || _isRestoring) return;
+
+            double current = _scrollViewer.VerticalOffset;
+            if (IsUserScrollingActive())
+            {
+                UpdateEdgeMode(current);
+                return;
+            }
+
+            if (ResolveEdgeTarget() is { } target && Math.Abs(current - target) > 0.5)
+            {
+                _isRestoring = true;
+                try
+                {
+                    _scrollViewer.ChangeView(null, target, null, disableAnimation: true);
+                }
+                finally
+                {
+                    _isRestoring = false;
+                }
+            }
+        }
+
+        public void MaintainEdgeOnRefresh()
+        {
+            EnsureScrollViewer();
+            if (_scrollViewer is null) return;
+
+            if (IsUserScrollingActive())
+            {
+                UpdateEdgeMode(_scrollViewer.VerticalOffset);
+                return;
+            }
+
+            if (_edgeMode == EdgeMode.None) return;
+
+            long version = ++_restoreVersion;
+            ApplyEdgeIfNeeded();
+
+            // レイアウト確定（ScrollableHeight 更新・仮想化再配置）後にも固定位置を再適用
+            dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_scrollViewer is null || _restoreVersion != version || IsUserScrollingActive()) return;
+                ApplyEdgeIfNeeded();
+            });
+        }
+
+        private void ApplyEdgeIfNeeded()
+        {
+            if (_scrollViewer is null) return;
+            if (ResolveEdgeTarget() is not { } target) return;
+            if (Math.Abs(_scrollViewer.VerticalOffset - target) <= 0.5) return;
+
+            _isRestoring = true;
+            try
+            {
+                _scrollViewer.ChangeView(null, target, null, disableAnimation: true);
+            }
+            finally
+            {
+                _isRestoring = false;
+            }
+        }
+    }
+
+    private ListEdgeScrollPin? _leftResultScrollPin;
+    private ListEdgeScrollPin? _rightResultScrollPin;
+
+    private void OnResultsViewRefreshed(object? sender, EventArgs e)
+    {
+        _leftResultScrollPin?.MaintainEdgeOnRefresh();
+        _rightResultScrollPin?.MaintainEdgeOnRefresh();
+    }
 
     public MainWindow()
     {
@@ -64,6 +232,15 @@ public sealed partial class MainWindow : Window
             (group, node) => ViewModel.SyncRouterGroupCurrentNode(group, node));
         AutoMonitorTabControl.Initialize(ViewModel, AutoMonitorService);
 
+        RulesetSchedulerService = new RulesetSchedulerService(
+            ViewModel.RouterService,
+            _sshService,
+            () => ViewModel.Settings,
+            () => ViewModel.RouterApiUrl,
+            () => ViewModel.RouterSecret,
+            () => DispatcherQueue.TryEnqueue(() => ViewModel.SaveCurrentSettings()),
+            msg => DispatcherQueue.TryEnqueue(() => ViewModel.AppendLog(msg)));
+
         DarkWindowHelper.AttachDarkChromeAndPreventFlash(this, RootGrid);
         InitializeTrayAndClosingBehavior();
         RegisterDialogCallbacks();
@@ -71,12 +248,15 @@ public sealed partial class MainWindow : Window
         ApplyLocalization();
 
         ViewModel.Loc.LanguageChanged += (_, _) => ApplyLocalization();
+        ViewModel.ResultsViewRefreshed += OnResultsViewRefreshed;
+        ViewModel.RouterTestEngineModeChanged += async (_, _) => await AutoMonitorService.ReloadProfilesAsync();
+        NodeRegionStore.RegionChanged += OnGlobalNodeRegionChanged;
         ViewModel.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainViewModel.IsSplitView))
                 UpdateSplitViewLayout();
-            else if (e.PropertyName == nameof(MainViewModel.IsBusy))
-                AutoMonitorService.IsPausedForSpeedTest = ViewModel.IsBusy;
+            else if (e.PropertyName is nameof(MainViewModel.IsBusy) or nameof(MainViewModel.IsRunning))
+                AutoMonitorService.IsPausedForSpeedTest = ViewModel.IsBusy || ViewModel.IsRunning;
         };
 
         ((INotifyCollectionChanged)ViewModel.LogLines).CollectionChanged += (_, _) =>
@@ -91,25 +271,62 @@ public sealed partial class MainWindow : Window
 
         RootGrid.Loaded += async (_, _) =>
         {
-            await ViewModel.InitializeStartupAsync();
+            _leftResultScrollPin ??= new ListEdgeScrollPin(LeftResultListView, DispatcherQueue);
+            _leftResultScrollPin.Attach();
+            _rightResultScrollPin ??= new ListEdgeScrollPin(RightResultListView, DispatcherQueue);
+            _rightResultScrollPin.Attach();
+
+            // テスト用 Mihomo と自動監視用 Mihomo・ルーター情報を並列起動して起動完了までの待ち時間を短縮
+            var startupTask = ViewModel.InitializeStartupAsync();
+            var monitorTask = ViewModel.Settings.AutoMonitor?.Enabled == true
+                ? AutoMonitorService.StartAsync()
+                : Task.CompletedTask;
+
+            await Task.WhenAll(startupTask, monitorTask);
+            RulesetSchedulerService.Start();
             _isWindowInitialized = true;
             _lastRouterAutoRefreshTick = Environment.TickCount64;
-            if (ViewModel.Settings.AutoMonitor?.Enabled == true)
-                await AutoMonitorService.StartAsync();
         };
-        Closed += async (_, _) =>
+        Closed += (_, _) =>
         {
+            ViewModel.ResultsViewRefreshed -= OnResultsViewRefreshed;
+            NodeRegionStore.RegionChanged -= OnGlobalNodeRegionChanged;
             Activated -= OnMainWindowActivated;
             FocusManager.GettingFocus -= OnGlobalGettingFocus;
             _trayIcon?.Dispose();
             _trayIcon = null;
             _rulesetDialog?.Close();
+            RulesetSchedulerService.Dispose();
             _sshService.Dispose();
             ConnectionsViewModel.Dispose();
+
+            // テスト用・自動監視用のリモート Mihomo を 1 回の SSH で一括停止（ローカル設定保存と並列実行して終了を高速化）
+            var remoteTargets = new List<(string RouterApiUrl, string WorkDir)>(2);
+            if (AutoMonitorService.DetachRemoteStopTarget() is { } monTarget)
+                remoteTargets.Add(monTarget);
+            if (ViewModel.DetachRemoteStopTarget() is { } testTarget)
+                remoteTargets.Add(testTarget);
+
+            Task remoteStopTask = remoteTargets.Count > 0
+                ? Task.Run(() =>
+                {
+                    foreach (var grp in remoteTargets.GroupBy(t => t.RouterApiUrl, StringComparer.OrdinalIgnoreCase))
+                    {
+                        RouterSshService.StopRemoteMihomoBatchSync(
+                            grp.Key,
+                            (string[])[.. grp.Select(x => x.WorkDir)],
+                            timeoutMs: 2500);
+                    }
+                })
+                : Task.CompletedTask;
+
+            SaveWindowBounds();
             AutoMonitorService.FlushStateSave();
             AutoMonitorService.Dispose();
-            SaveWindowBounds();
-            await ViewModel.DisposeAsync();
+
+            // ウィンドウは Hide() 済みのため、設定保存とログフラッシュ・ルーター一括停止の完了を確実に待ってからプロセスを終了する
+            ViewModel.DisposeSync();
+            try { remoteStopTask.Wait(2800); } catch { }
         };
     }
 
@@ -220,6 +437,17 @@ public sealed partial class MainWindow : Window
             if (s.LogPaneHeight > 0)
                 BottomPaneRow.Height = new GridLength(s.LogPaneHeight, GridUnitType.Star);
         }
+
+        if (s.ResultColumnWidths is { Count: > 0 })
+        {
+            foreach (var kv in s.ResultColumnWidths)
+            {
+                if (kv.Key >= 1 && kv.Key < _resultColumnWidths.Length && kv.Value >= 28 && kv.Value <= 1600)
+                    _resultColumnWidths[kv.Key] = new GridLength(kv.Value);
+            }
+            ApplyResultColumnWidths();
+        }
+        AttachResultColumnResizeHandles();
     }
 
     private void SavePaneSizes()
@@ -244,10 +472,23 @@ public sealed partial class MainWindow : Window
             if (BottomPaneRow.ActualHeight > 0)
                 s.LogPaneHeight = BottomPaneRow.ActualHeight;
         }
+
+        SaveResultColumnWidthsToSettings();
+    }
+
+    private void SaveResultColumnWidthsToSettings()
+    {
+        var dict = ViewModel.Settings.ResultColumnWidths ??= [];
+        for (int i = 1; i < _resultColumnWidths.Length; i++)
+        {
+            if (_resultColumnWidths[i].IsAbsolute && _resultColumnWidths[i].Value >= 28)
+                dict[i] = Math.Round(_resultColumnWidths[i].Value);
+        }
     }
 
     private void ApplyLocalization()
     {
+        DarkWindowHelper.ApplyLanguageFont(RootGrid);
         var loc = ViewModel.Loc;
         Title = loc.Get("App_Title");
         TxtTopTabSpeed.Text = loc.Get("Tab_SpeedTest");
@@ -269,6 +510,8 @@ public sealed partial class MainWindow : Window
         BtnNodeAll.Content = loc.Get("Btn_All");
         BtnNodeNone.Content = loc.Get("Btn_None");
         ChkSelectedOnly.Content = loc.Get("Chk_ShowSelectedOnly");
+        ChkUseRouterTestEngine.Content = loc.Get("Chk_UseRouterTestEngine");
+        ToolTipService.SetToolTip(ChkUseRouterTestEngine, loc.Get("Tip_UseRouterTestEngine"));
         LblRouterGroupsTitle.Text = loc.Get("Group_RouterGroups");
         BtnRouterRefresh.Content = loc.Get("Btn_Update");
         BtnRouterAdd.Content = loc.Get("Btn_Add");
@@ -414,6 +657,8 @@ public sealed partial class MainWindow : Window
         SaveWindowBounds();
         _trayIcon?.Dispose();
         _trayIcon = null;
+        // 終了処理（設定保存・ルーター一括停止）を待つ前にウィンドウを即座に非表示にして体感終了速度を最大化
+        DarkWindowHelper.GetAppWindow(this)?.Hide();
         Close();
     }
 
@@ -761,6 +1006,32 @@ public sealed partial class MainWindow : Window
         ViewModel.NodeExcludeText = string.Join(" ", tokens);
     }
 
+    private void OnRegionButtonLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string regionKey } btn) return;
+        if (btn.Content is StackPanel) return;
+
+        var flagSrc = FlagIconHelper.GetFlagSourceForRegion(regionKey);
+        if (flagSrc is null) return;
+
+        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        sp.Children.Add(new Image
+        {
+            Source = flagSrc,
+            Width = 15,
+            Height = 10,
+            Stretch = Stretch.Uniform,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        sp.Children.Add(new TextBlock
+        {
+            Text = regionKey,
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        btn.Content = sp;
+    }
+
     private void OnRegionToggleClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string regionKey })
@@ -915,11 +1186,22 @@ public sealed partial class MainWindow : Window
     }
 
     private static readonly SolidColorBrush FlagTextForeground = new(Windows.UI.Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
+    private readonly HashSet<StackPanel> _activeNodeFlagPanels = [];
+    private int _pendingNodeFlagUiRefresh;
 
     private void OnFlagTextPanelLoaded(object sender, RoutedEventArgs e)
     {
         if (sender is StackPanel panel)
+        {
+            _activeNodeFlagPanels.Add(panel);
             PopulateFlagTextPanel(panel, panel.DataContext as string);
+        }
+    }
+
+    private void OnFlagTextPanelUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel)
+            _activeNodeFlagPanels.Remove(panel);
     }
 
     private void OnFlagTextPanelDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
@@ -929,7 +1211,24 @@ public sealed partial class MainWindow : Window
     }
 
     private static void PopulateFlagTextPanel(StackPanel panel, string? text)
-        => FlagIconHelper.PopulateTextWithFlags(panel, text, FlagTextForeground, flagWidth: 16, flagHeight: 11, flagRightMargin: 4);
+        => FlagIconHelper.PopulateNodeWithFlag(panel, text, FlagTextForeground, flagWidth: 16, flagHeight: 11, flagRightMargin: 4);
+
+    private void OnGlobalNodeRegionChanged(string _, string __)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _pendingNodeFlagUiRefresh, 1) != 0)
+            return;
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _pendingNodeFlagUiRefresh, 0);
+
+            foreach (var panel in _activeNodeFlagPanels)
+                PopulateFlagTextPanel(panel, panel.DataContext as string);
+
+            foreach (var (rtb, sub) in _logTextSubscriptions)
+                PopulateLogRichTextBlock(rtb, sub.Item.Text);
+        });
+    }
 
     private void SyncRouterComboSelection(ComboBox? combo)
     {
@@ -1040,10 +1339,11 @@ public sealed partial class MainWindow : Window
             await _sshService.OpenRemoteFileInDefaultEditorAsync(
                 ViewModel.RouterApiUrl,
                 RouterSshService.DefaultRemoteYamlPath,
-                onSynced: _ => DispatcherQueue.TryEnqueue(() =>
+                onSynced: detail => DispatcherQueue.TryEnqueue(() =>
                 {
-                    ViewModel.RouterStatusText = loc.Get("Status_RouterSshSynced");
-                    ViewModel.AppendLog($"[SSH] {loc.Get("Status_RouterSshSynced")}");
+                    string msg = $"{loc.Get("Status_RouterSshSynced")}: {detail}";
+                    ViewModel.RouterStatusText = msg;
+                    ViewModel.AppendLog($"[SSH] {msg}");
                 }),
                 onSyncError: err => DispatcherQueue.TryEnqueue(() =>
                 {
@@ -1073,8 +1373,11 @@ public sealed partial class MainWindow : Window
             _sshService,
             () => ViewModel.RouterApiUrl,
             () => ViewModel.RouterSecret,
-            () => ViewModel.Settings.MihomoPath,
-            ownerWindow: this);
+            () => ToolDownloadService.ResolveMihomoPath(ViewModel.Settings),
+            ownerWindow: this,
+            settings: ViewModel.Settings,
+            saveSettings: () => ViewModel.SaveCurrentSettings(),
+            scheduler: RulesetSchedulerService);
         _rulesetDialog.Show();
     }
 
@@ -1100,7 +1403,10 @@ public sealed partial class MainWindow : Window
                 return;
 
             ViewModel.RouterStatusText = loc.Get("Status_RouterMc2Restarting");
-            await _sshService.RestartMagicCatling2Async(ViewModel.RouterApiUrl);
+            ViewModel.AppendLog($"[SSH] {loc.Get("Status_RouterMc2Restarting")}");
+            await _sshService.RestartMagicCatling2Async(
+                ViewModel.RouterApiUrl,
+                onLogLine: line => DispatcherQueue.TryEnqueue(() => ViewModel.AppendLog($"[SSH] {line}")));
             ViewModel.RouterStatusText = loc.Get("Status_RouterMc2Restarted");
             ViewModel.AppendLog($"[SSH] {loc.Get("Status_RouterMc2Restarted")}");
             await Task.Delay(2500);
@@ -1365,6 +1671,13 @@ public sealed partial class MainWindow : Window
             });
         };
         batch.End();
+    }
+
+    private void OnToggleAdvancedSettingsClick(object sender, RoutedEventArgs e)
+    {
+        bool expanded = BtnToggleAdvancedSettings.IsChecked == true;
+        BtnToggleAdvancedSettings.Content = expanded ? "<<" : ">>";
+        AdvancedSettingsBar.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnIpModeRadioChecked(object sender, RoutedEventArgs e)
@@ -1693,22 +2006,220 @@ public sealed partial class MainWindow : Window
         ViewModel.SaveTabsSession();
     }
 
+    private readonly GridLength[] _resultColumnWidths =
+    [
+        new(32),
+        new(36),
+        new(2.2, GridUnitType.Star),
+        new(64),
+        new(64),
+        new(85),
+        new(85),
+        new(95),
+        new(115),
+        new(68),
+        new(150),
+        new(68),
+        new(2.2, GridUnitType.Star)
+    ];
+
+    private int _lastRightClickedHeaderColIndex = 2;
+    private bool _resultResizeHandlesAttached;
+    private int _resDragColIndex = -1;
+    private double _resDragStartX;
+    private double _resDragStartWidth;
+    private static readonly InputCursor ResizeWestEastCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
+
+    private void AttachResultColumnResizeHandles()
+    {
+        if (_resultResizeHandlesAttached) return;
+        _resultResizeHandlesAttached = true;
+
+        int colCount = Math.Min(LeftResultHeaderGrid.ColumnDefinitions.Count, _resultColumnWidths.Length);
+        for (int i = 1; i < colCount; i++)
+        {
+            int colIndex = i;
+            var thumb = new Border
+            {
+                Width = 8,
+                Background = new SolidColorBrush(Colors.Transparent),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Margin = new Thickness(0, 0, -4, 0)
+            };
+            Canvas.SetZIndex(thumb, 10);
+            DragCursorHelper.SetCursor(thumb, ResizeWestEastCursor);
+
+            thumb.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(thumb).Properties.IsLeftButtonPressed) return;
+                e.Handled = true;
+                _resDragColIndex = colIndex;
+                _resDragStartX = e.GetCurrentPoint(LeftResultHeaderGrid).Position.X;
+                _resDragStartWidth = LeftResultHeaderGrid.ColumnDefinitions[colIndex].ActualWidth;
+                thumb.CapturePointer(e.Pointer);
+            };
+            thumb.PointerMoved += (_, e) =>
+            {
+                if (_resDragColIndex != colIndex) return;
+                e.Handled = true;
+                double curX = e.GetCurrentPoint(LeftResultHeaderGrid).Position.X;
+                double minWidth = colIndex == 1 ? 32 : 46;
+                double newWidth = Math.Clamp(_resDragStartWidth + (curX - _resDragStartX), minWidth, 1200);
+                _resultColumnWidths[colIndex] = new GridLength(Math.Round(newWidth));
+                ApplyResultColumnWidths();
+            };
+            void EndDrag(object _, PointerRoutedEventArgs e)
+            {
+                if (_resDragColIndex != colIndex) return;
+                _resDragColIndex = -1;
+                thumb.ReleasePointerCapture(e.Pointer);
+                SaveResultColumnWidthsToSettings();
+                ViewModel.SaveCurrentSettings();
+            }
+            thumb.PointerReleased += EndDrag;
+            thumb.PointerCaptureLost += EndDrag;
+
+            thumb.Tapped += (_, e) => e.Handled = true;
+
+            Grid.SetColumn(thumb, colIndex);
+            LeftResultHeaderGrid.Children.Add(thumb);
+        }
+    }
+
+    private void OnResultHeaderRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        _lastRightClickedHeaderColIndex = 2;
+        double x = e.GetPosition(LeftResultHeaderGrid).X;
+        double acc = 0;
+        for (int i = 0; i < LeftResultHeaderGrid.ColumnDefinitions.Count; i++)
+        {
+            acc += LeftResultHeaderGrid.ColumnDefinitions[i].ActualWidth;
+            if (x <= acc)
+            {
+                _lastRightClickedHeaderColIndex = i;
+                break;
+            }
+        }
+    }
+
     private void OnResultHeaderMenuOpening(object sender, object e)
     {
         var loc = ViewModel.Loc;
         MenuResHeaderAutoFitCol.Text = loc.Get("Conn_Menu_AutoFitColumn");
         MenuResHeaderAutoFitAll.Text = loc.Get("Conn_Menu_AutoFitAllColumns");
+        MenuResHeaderAutoFitCol.IsEnabled = _lastRightClickedHeaderColIndex >= 1;
     }
 
     private void OnResultHeaderAutoFitClick(object sender, RoutedEventArgs e)
     {
-        // ListView ベースの固定比率レイアウトでは列幅維持
-        ViewModel.RefreshLeftVisibleResults();
+        if (_lastRightClickedHeaderColIndex < 1 || _lastRightClickedHeaderColIndex >= _resultColumnWidths.Length)
+            return;
+
+        AutoFitResultColumnCore(_lastRightClickedHeaderColIndex);
+        ApplyResultColumnWidths();
+        SaveResultColumnWidthsToSettings();
+        ViewModel.SaveCurrentSettings();
     }
 
     private void OnResultHeaderAutoFitAllClick(object sender, RoutedEventArgs e)
     {
-        ViewModel.RefreshLeftVisibleResults();
+        for (int i = 1; i < _resultColumnWidths.Length; i++)
+        {
+            AutoFitResultColumnCore(i);
+        }
+        ApplyResultColumnWidths();
+        SaveResultColumnWidthsToSettings();
+        ViewModel.SaveCurrentSettings();
+    }
+
+    private void AutoFitResultColumnCore(int colIndex)
+    {
+        if (colIndex < 1 || colIndex >= _resultColumnWidths.Length) return;
+
+        string headerText = LeftResultHeaderGrid.Children
+            .OfType<TextBlock>()
+            .FirstOrDefault(tb => Grid.GetColumn(tb) == colIndex)?.Text ?? string.Empty;
+
+        double maxWidth = MeasureResultTextWidth(headerText) + 16;
+
+        foreach (var row in ViewModel.LeftVisibleResults)
+        {
+            string val = GetResultColumnText(row, colIndex);
+            if (string.IsNullOrEmpty(val)) continue;
+
+            double w = MeasureResultTextWidth(val) + 14;
+            if (colIndex == 2 && row.FlagVisibility == Visibility.Visible)
+                w += 21; // 国旗 Image (16px) + 右マージン (5px)
+            if (colIndex == 4 && row.RegionFlagVisibility == Visibility.Visible)
+                w += 19; // 国旗 Image (15px) + Spacing (4px)
+            if (colIndex == 1)
+                w += 4; // 右寄せの Margin (0,0,4,0)
+
+            if (w > maxWidth)
+                maxWidth = w;
+        }
+
+        double minWidth = colIndex == 1 ? 32 : 46;
+        _resultColumnWidths[colIndex] = new GridLength(Math.Clamp(Math.Ceiling(maxWidth), minWidth, 900));
+    }
+
+    private static string GetResultColumnText(MeasureResult row, int colIndex) => colIndex switch
+    {
+        1 => row.IndexText,
+        2 => row.Node,
+        3 => row.Status,
+        4 => row.RegionCode,
+        5 => row.AvgSpeedText,
+        6 => row.PeakSpeedText,
+        7 => row.TotalMbDisplay,
+        8 => row.Ipv4,
+        9 => row.Ipv4LatencyText,
+        10 => row.Ipv6,
+        11 => row.Ipv6LatencyText,
+        12 => row.Detail,
+        _ => string.Empty
+    };
+
+    private static double MeasureResultTextWidth(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        var tb = new TextBlock { Text = text, FontSize = 12 };
+        tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return tb.DesiredSize.Width;
+    }
+
+    private void ApplyResultColumnWidths()
+    {
+        for (int i = 0; i < LeftResultHeaderGrid.ColumnDefinitions.Count && i < _resultColumnWidths.Length; i++)
+        {
+            LeftResultHeaderGrid.ColumnDefinitions[i].Width = _resultColumnWidths[i];
+        }
+
+        foreach (var item in ViewModel.LeftVisibleResults)
+        {
+            if (LeftResultListView.ContainerFromItem(item) is ListViewItem lvi
+                && lvi.ContentTemplateRoot is Grid rowGrid)
+            {
+                ApplyRowColumnWidths(rowGrid);
+            }
+        }
+    }
+
+    private void ApplyRowColumnWidths(Grid rowGrid)
+    {
+        for (int i = 0; i < rowGrid.ColumnDefinitions.Count && i < _resultColumnWidths.Length; i++)
+        {
+            rowGrid.ColumnDefinitions[i].Width = _resultColumnWidths[i];
+        }
+    }
+
+    private void OnResultListContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (!args.InRecycleQueue && args.ItemContainer.ContentTemplateRoot is Grid rowGrid)
+        {
+            ApplyRowColumnWidths(rowGrid);
+        }
     }
 
     private int _lastRightClickedResultColIndex = 2;
@@ -1822,10 +2333,9 @@ public sealed partial class MainWindow : Window
         {
             var (icon, title) = RouterProxyGroupItem.SplitLeadingEmoji(groupName);
             string? flagCode = RouterProxyGroupItem.TryExtractFlagCode(icon);
-            var flagUri = flagCode is not null
-                ? System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{flagCode}.svg")
+            var flagSource = flagCode is not null
+                ? FlagIconHelper.GetCachedFlagSource(flagCode)
                 : null;
-            bool hasFlag = flagUri is not null && System.IO.File.Exists(flagUri);
 
             var mi = new MenuFlyoutItem
             {
@@ -1834,11 +2344,13 @@ public sealed partial class MainWindow : Window
                 DataContext = row
             };
 
-            if (hasFlag && flagUri is not null)
+            if (flagSource is not null)
             {
                 mi.Icon = new ImageIcon
                 {
-                    Source = new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(flagUri))
+                    Source = flagSource,
+                    Width = 16,
+                    Height = 12
                 };
             }
             else if (!string.IsNullOrEmpty(icon))
@@ -1946,63 +2458,63 @@ public sealed partial class MainWindow : Window
     private static readonly SolidColorBrush LogWarnYellowBrush = new(Color.FromArgb(255, 0xFF, 0xD5, 0x4F));
     private static readonly SolidColorBrush LogInfoBlueBrush = new(Color.FromArgb(255, 0x4F, 0xC3, 0xF7));
 
-    private static readonly (string Keyword, SolidColorBrush Brush, bool Bold)[] LogHighlightRules =
+    private static readonly FlagIconHelper.RichHighlightRule[] LogHighlightRules =
     [
         // 赤: エラー・取得失敗
-        ("取得失敗", LogErrorRedBrush, true),
-        ("エラー", LogErrorRedBrush, true),
-        ("Error", LogErrorRedBrush, true),
-        ("error", LogErrorRedBrush, true),
-        ("错误", LogErrorRedBrush, true),
-        ("获取失败", LogErrorRedBrush, true),
+        new("取得失敗", LogErrorRedBrush, true),
+        new("エラー", LogErrorRedBrush, true),
+        new("Error", LogErrorRedBrush, true),
+        new("error", LogErrorRedBrush, true),
+        new("错误", LogErrorRedBrush, true),
+        new("获取失败", LogErrorRedBrush, true),
 
         // 緑: 成功・測定完了
-        ("取得成功", LogCompleteGreenBrush, true),
-        ("获取成功", LogCompleteGreenBrush, true),
-        ("完了", LogCompleteGreenBrush, true),
-        ("completed", LogCompleteGreenBrush, true),
-        ("Completed", LogCompleteGreenBrush, true),
-        ("完成", LogCompleteGreenBrush, true),
+        new("取得成功", LogCompleteGreenBrush, true),
+        new("获取成功", LogCompleteGreenBrush, true),
+        new("完了", LogCompleteGreenBrush, true),
+        new("completed", LogCompleteGreenBrush, true),
+        new("Completed", LogCompleteGreenBrush, true),
+        new("完成", LogCompleteGreenBrush, true),
 
         // 灰: DEAD
-        ("DEAD", LogDeadGrayBrush, true),
+        new("DEAD", LogDeadGrayBrush, true),
 
         // 水色: 開始・切替・タグ
-        ("測定開始", LogInfoBlueBrush, true),
-        ("Started", LogInfoBlueBrush, true),
-        ("开始测试", LogInfoBlueBrush, true),
-        ("グループ切替", LogInfoBlueBrush, false),
-        ("Group switched", LogInfoBlueBrush, false),
-        ("策略组切换", LogInfoBlueBrush, false),
-        ("[事前解析]", LogInfoBlueBrush, false),
-        ("[Pre-resolve]", LogInfoBlueBrush, false),
-        ("[预解析]", LogInfoBlueBrush, false),
-        ("[Cookie]", LogInfoBlueBrush, false),
-        ("[SSH]", LogInfoBlueBrush, false),
+        new("測定開始", LogInfoBlueBrush, true),
+        new("Started", LogInfoBlueBrush, true),
+        new("开始测试", LogInfoBlueBrush, true),
+        new("グループ切替", LogInfoBlueBrush, false),
+        new("Group switched", LogInfoBlueBrush, false),
+        new("策略组切换", LogInfoBlueBrush, false),
+        new("[事前解析]", LogInfoBlueBrush, false),
+        new("[Pre-resolve]", LogInfoBlueBrush, false),
+        new("[预解析]", LogInfoBlueBrush, false),
+        new("[Cookie]", LogInfoBlueBrush, false),
+        new("[SSH]", LogInfoBlueBrush, false),
 
         // 黄: 警告・関連語
-        ("警告", LogWarnYellowBrush, true),
-        ("Warning", LogWarnYellowBrush, true),
-        ("warning", LogWarnYellowBrush, true),
-        ("WARN", LogWarnYellowBrush, true),
-        ("注意", LogWarnYellowBrush, true),
-        ("Bot判定", LogWarnYellowBrush, false),
-        ("Bot check", LogWarnYellowBrush, false),
-        ("人机验证", LogWarnYellowBrush, false),
-        ("データ不足", LogWarnYellowBrush, false),
-        ("タイムアウト", LogWarnYellowBrush, false),
-        ("Timeout", LogWarnYellowBrush, false),
-        ("timeout", LogWarnYellowBrush, false),
-        ("超时", LogWarnYellowBrush, false),
-        ("キャンセル", LogWarnYellowBrush, false),
-        ("Cancelled", LogWarnYellowBrush, false),
-        ("Canceled", LogWarnYellowBrush, false),
-        ("已取消", LogWarnYellowBrush, false),
-        ("中止", LogWarnYellowBrush, false),
-        ("Aborted", LogWarnYellowBrush, false),
-        ("失敗", LogWarnYellowBrush, false),
-        ("Failed", LogWarnYellowBrush, false),
-        ("失败", LogWarnYellowBrush, false),
+        new("警告", LogWarnYellowBrush, true),
+        new("Warning", LogWarnYellowBrush, true),
+        new("warning", LogWarnYellowBrush, true),
+        new("WARN", LogWarnYellowBrush, true),
+        new("注意", LogWarnYellowBrush, true),
+        new("Bot判定", LogWarnYellowBrush, false),
+        new("Bot check", LogWarnYellowBrush, false),
+        new("人机验证", LogWarnYellowBrush, false),
+        new("データ不足", LogWarnYellowBrush, false),
+        new("タイムアウト", LogWarnYellowBrush, false),
+        new("Timeout", LogWarnYellowBrush, false),
+        new("timeout", LogWarnYellowBrush, false),
+        new("超时", LogWarnYellowBrush, false),
+        new("キャンセル", LogWarnYellowBrush, false),
+        new("Cancelled", LogWarnYellowBrush, false),
+        new("Canceled", LogWarnYellowBrush, false),
+        new("已取消", LogWarnYellowBrush, false),
+        new("中止", LogWarnYellowBrush, false),
+        new("Aborted", LogWarnYellowBrush, false),
+        new("失敗", LogWarnYellowBrush, false),
+        new("Failed", LogWarnYellowBrush, false),
+        new("失败", LogWarnYellowBrush, false),
     ];
 
     private sealed class LogTextSubscription
@@ -2011,119 +2523,63 @@ public sealed partial class MainWindow : Window
         public required System.ComponentModel.PropertyChangedEventHandler Handler { get; init; }
     }
 
-    private readonly Dictionary<TextBlock, LogTextSubscription> _logTextSubscriptions = [];
+    private readonly Dictionary<RichTextBlock, LogTextSubscription> _logTextSubscriptions = [];
 
-    private void OnLogLineTextBlockLoaded(object sender, RoutedEventArgs e)
+    private void OnLogLineRichTextLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is TextBlock tb)
-            AttachLogTextSubscription(tb, tb.DataContext as LogLineItem);
+        if (sender is RichTextBlock rtb)
+            AttachLogTextSubscription(rtb, rtb.DataContext as LogLineItem);
     }
 
-    private void OnLogLineTextBlockUnloaded(object sender, RoutedEventArgs e)
+    private void OnLogLineRichTextUnloaded(object sender, RoutedEventArgs e)
     {
-        if (sender is TextBlock tb)
-            DetachLogTextSubscription(tb);
+        if (sender is RichTextBlock rtb)
+            DetachLogTextSubscription(rtb);
     }
 
-    private void OnLogLineTextBlockDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    private void OnLogLineRichTextDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
     {
-        if (sender is TextBlock tb)
-            AttachLogTextSubscription(tb, args.NewValue as LogLineItem);
+        if (sender is RichTextBlock rtb)
+            AttachLogTextSubscription(rtb, args.NewValue as LogLineItem);
     }
 
-    private void AttachLogTextSubscription(TextBlock tb, LogLineItem? item)
+    private void AttachLogTextSubscription(RichTextBlock rtb, LogLineItem? item)
     {
-        DetachLogTextSubscription(tb);
-        PopulateLogTextBlock(tb, item?.Text);
+        DetachLogTextSubscription(rtb);
+        PopulateLogRichTextBlock(rtb, item?.Text);
         if (item is null) return;
 
         void Handler(object? _, System.ComponentModel.PropertyChangedEventArgs e)
         {
             if (e.PropertyName == nameof(LogLineItem.Text))
             {
-                if (tb.DispatcherQueue.HasThreadAccess)
-                    PopulateLogTextBlock(tb, item.Text);
+                if (rtb.DispatcherQueue.HasThreadAccess)
+                    PopulateLogRichTextBlock(rtb, item.Text);
                 else
-                    tb.DispatcherQueue.TryEnqueue(() => PopulateLogTextBlock(tb, item.Text));
+                    rtb.DispatcherQueue.TryEnqueue(() => PopulateLogRichTextBlock(rtb, item.Text));
             }
         }
 
         item.PropertyChanged += Handler;
-        _logTextSubscriptions[tb] = new LogTextSubscription { Item = item, Handler = Handler };
+        _logTextSubscriptions[rtb] = new LogTextSubscription { Item = item, Handler = Handler };
     }
 
-    private void DetachLogTextSubscription(TextBlock tb)
+    private void DetachLogTextSubscription(RichTextBlock rtb)
     {
-        if (!_logTextSubscriptions.Remove(tb, out var sub)) return;
+        if (!_logTextSubscriptions.Remove(rtb, out var sub)) return;
         sub.Item.PropertyChanged -= sub.Handler;
     }
 
-    private static void PopulateLogTextBlock(TextBlock tb, string? text)
-    {
-        tb.Inlines.Clear();
-        if (string.IsNullOrEmpty(text)) return;
-
-        int pos = 0;
-
-        // 先頭のタイムスタンプ [HH:mm:ss] を控えめなグレーにする
-        if (text.Length >= 10 && text[0] == '[' && text[3] == ':' && text[6] == ':' && text[9] == ']')
-        {
-            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-            {
-                Text = text[..10],
-                Foreground = LogTimestampBrush
-            });
-            pos = 10;
-        }
-
-        while (pos < text.Length)
-        {
-            int bestIdx = -1;
-            int bestLen = 0;
-            SolidColorBrush? bestBrush = null;
-            bool bestBold = false;
-
-            foreach (var (kw, brush, bold) in LogHighlightRules)
-            {
-                int idx = text.IndexOf(kw, pos, StringComparison.Ordinal);
-                if (idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && kw.Length > bestLen)))
-                {
-                    bestIdx = idx;
-                    bestLen = kw.Length;
-                    bestBrush = brush;
-                    bestBold = bold;
-                }
-            }
-
-            if (bestIdx < 0)
-            {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-                {
-                    Text = text[pos..],
-                    Foreground = LogDefaultBrush
-                });
-                break;
-            }
-
-            if (bestIdx > pos)
-            {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-                {
-                    Text = text[pos..bestIdx],
-                    Foreground = LogDefaultBrush
-                });
-            }
-
-            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-            {
-                Text = text.Substring(bestIdx, bestLen),
-                Foreground = bestBrush!,
-                FontWeight = bestBold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal
-            });
-
-            pos = bestIdx + bestLen;
-        }
-    }
+    private static void PopulateLogRichTextBlock(RichTextBlock rtb, string? text)
+        => FlagIconHelper.PopulateRichTextWithNodeFlags(
+            rtb,
+            text,
+            LogDefaultBrush,
+            LogTimestampBrush,
+            LogHighlightRules,
+            flagWidth: 15,
+            flagHeight: 10,
+            flagRightMargin: 3);
 
     // スプリッタ操作
     private void OnHorizontalSplitterPressed(object sender, PointerRoutedEventArgs e)

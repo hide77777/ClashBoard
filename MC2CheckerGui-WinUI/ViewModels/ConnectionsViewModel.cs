@@ -132,7 +132,16 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         _mainVm = mainVm;
 
         foreach (var def in AllColumnDefs)
-            ColumnWidths[def.Key] = def.DefaultWidth;
+        {
+            double w = def.DefaultWidth;
+            if (_mainVm.Settings.ConnectionColumnWidths is { Count: > 0 } savedWidths
+                && savedWidths.TryGetValue(def.Key, out double savedW)
+                && savedW >= 32 && savedW <= 1600)
+            {
+                w = savedW;
+            }
+            ColumnWidths[def.Key] = w;
+        }
 
         IsCollecting = _mainVm.Settings.ConnectionCollectEnabled;
         UpdateIntervalMs = _mainVm.Settings.ConnectionUpdateIntervalMs is 100 or 200 or 500 or 1000
@@ -236,6 +245,17 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
             ActiveColumnKeys = [.. AppSettings.DefaultConnectionColumns];
         }
         ColumnsLayoutChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void SaveColumnWidths()
+    {
+        var dict = _mainVm.Settings.ConnectionColumnWidths ??= [];
+        foreach (var kv in ColumnWidths)
+        {
+            if (kv.Value >= 32 && kv.Value <= 1600)
+                dict[kv.Key] = Math.Round(kv.Value);
+        }
+        _mainVm.SaveCurrentSettings();
     }
 
     public void SaveVisibleColumns(List<string> newKeys)

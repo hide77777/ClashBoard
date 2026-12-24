@@ -19,8 +19,11 @@ public sealed class LogFileService : IAsyncDisposable
 
     public LogFileService()
     {
-        CleanupOldLogs();
-        _workerTask = Task.Run(ProcessQueueAsync);
+        _workerTask = Task.Run(async () =>
+        {
+            CleanupOldLogs();
+            await ProcessQueueAsync().ConfigureAwait(false);
+        });
     }
 
     private static string GetTodayLogPath() => Path.Combine(AppPaths.LogsDir, $"{DateTime.Now:yyyy-MM-dd}.log");
@@ -170,6 +173,6 @@ public sealed class LogFileService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _channel.Writer.TryComplete();
-        await Task.WhenAny(_workerTask, Task.Delay(2000));
+        await Task.WhenAny(_workerTask, Task.Delay(800)).ConfigureAwait(false);
     }
 }

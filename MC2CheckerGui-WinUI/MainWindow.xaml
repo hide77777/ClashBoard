@@ -276,12 +276,12 @@
                                             <StackPanel Orientation="Horizontal" Spacing="4">
                                                 <Button x:Name="BtnNodeAll" Content="全選択" Command="{Binding SelectAllFilteredNodesCommand}" Padding="8,3" FontSize="12" />
                                                 <Button x:Name="BtnNodeNone" Content="全解除" Command="{Binding DeselectAllFilteredNodesCommand}" Padding="8,3" FontSize="12" />
-                                                <Button Content="HK" Tag="HK" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
-                                                <Button Content="JP" Tag="JP" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
-                                                <Button Content="TW" Tag="TW" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
-                                                <Button Content="SG" Tag="SG" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
-                                                <Button Content="KR" Tag="KR" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
-                                                <Button Content="US" Tag="US" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="HK" Tag="HK" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="JP" Tag="JP" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="TW" Tag="TW" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="SG" Tag="SG" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="KR" Tag="KR" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
+                                                <Button Content="US" Tag="US" Loaded="OnRegionButtonLoaded" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
                                                 <Button Content="SEA" Tag="SEA" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
                                                 <Button Content="OTHER" Tag="OTHER" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
                                                 <Button Content="×2" Tag="X2" Click="OnRegionToggleClick" Padding="7,3" FontSize="12" />
@@ -484,6 +484,7 @@
                                                                     <DataTemplate>
                                                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
                                                                                     Loaded="OnFlagTextPanelLoaded"
+                                                                                    Unloaded="OnFlagTextPanelUnloaded"
                                                                                     DataContextChanged="OnFlagTextPanelDataContextChanged" />
                                                                     </DataTemplate>
                                                                 </ComboBox.ItemTemplate>
@@ -522,14 +523,55 @@
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
 
-                                <!-- 共通設定バー（左にパラメータ、右端に分割/クリア/読込/保存を右寄せ配置） -->
-                                <Grid Grid.Row="0" Margin="0,0,0,6">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
+                                <!-- 共通設定バー（上段: 絞込・除外・IPモード・ルーター実行・>>展開 / 右端に分割・クリア・読込・保存、下段: 展開時の詳細設定・フィルタ） -->
+                                <StackPanel Grid.Row="0" Spacing="6" Margin="0,0,0,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
 
-                                    <ScrollViewer Grid.Column="0" HorizontalAlignment="Left" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                        <ScrollViewer Grid.Column="0" HorizontalAlignment="Left" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" IsTabStop="False">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <TextBlock x:Name="LblResFilterLeft" Text="絞込:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
+                                                <TextBox Width="120" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.FilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
+
+                                                <TextBlock x:Name="LblResExcludeLeft" Text="除外:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
+                                                <TextBox Width="120" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.ExcludeText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
+
+                                                <RadioButton x:Name="RbIpV4" Content="IPv4" GroupName="IpMode" Tag="IPV4" Checked="OnIpModeRadioChecked"
+                                                             IsEnabled="{Binding SelectedTestMode.AllowIpv4}" MinWidth="0" Margin="6,0,0,0" FontSize="12" />
+                                                <RadioButton x:Name="RbIpV6" Content="IPv6" GroupName="IpMode" Tag="IPV6" Checked="OnIpModeRadioChecked"
+                                                             IsEnabled="{Binding SelectedTestMode.AllowIpv6}" MinWidth="0" FontSize="12" />
+                                                <RadioButton x:Name="RbIpDual" Content="IPv4+IPv6" GroupName="IpMode" Tag="DUAL" Checked="OnIpModeRadioChecked"
+                                                             IsEnabled="{Binding SelectedTestMode.AllowDual}" MinWidth="0" FontSize="12" />
+
+                                                <CheckBox x:Name="ChkUseRouterTestEngine" Content="ルーター実行"
+                                                          IsChecked="{Binding UseRouterTestEngine, Mode=TwoWay}"
+                                                          IsEnabled="{Binding CanToggleRouterEngine}"
+                                                          MinWidth="0" Margin="6,0,0,0" Padding="6,0,0,0" FontSize="12"
+                                                          VerticalAlignment="Center" VerticalContentAlignment="Center" />
+
+                                                <TextBlock Text="{Binding LeftFilterCountText}" VerticalAlignment="Center" Foreground="#9CDCFE" FontSize="12" Margin="4,0,0,0" />
+
+                                                <ToggleButton x:Name="BtnToggleAdvancedSettings" Content="&gt;&gt;" Click="OnToggleAdvancedSettingsClick"
+                                                              Padding="8,2" MinWidth="32" Height="26" FontSize="12" Margin="4,0,0,0" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </ScrollViewer>
+
+                                        <!-- 右端アクションボタン群 -->
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" Margin="8,0,0,0">
+                                            <ToggleButton x:Name="BtnSplitToggle" Content="分割" IsChecked="{Binding IsSplitView, Mode=TwoWay}" Padding="10,3" FontSize="12" />
+                                            <Button x:Name="BtnClearResults" Content="クリア" Click="OnClearLeftTabResultsClick" Padding="10,3" FontSize="12" />
+                                            <Button x:Name="BtnLoadResults" Content="結果読込" Click="OnLoadResultsFileClick" Padding="10,3" FontSize="12" />
+                                            <Button x:Name="BtnSaveResults" Content="JSON保存" Click="OnSaveLeftResultsFileClick" Padding="10,3" FontSize="12" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- 展開時の詳細設定・追加フィルタ列（デフォルト非表示） -->
+                                    <ScrollViewer x:Name="AdvancedSettingsBar" Visibility="Collapsed" HorizontalAlignment="Left" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" IsTabStop="False">
                                         <StackPanel Orientation="Horizontal" Spacing="6">
                                             <TextBlock x:Name="LblInterval" Text="更新間隔:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
                                             <ComboBox ItemsSource="{Binding UpdateIntervalOptions}" SelectedItem="{Binding UiUpdateIntervalMs, Mode=TwoWay}" Width="82" FontSize="12" />
@@ -550,25 +592,32 @@
                                             <TextBlock Text="ms" VerticalAlignment="Center" Foreground="#9E9E9E" FontSize="11" />
 
                                             <TextBlock x:Name="LblConcurrency" Text="並列:" VerticalAlignment="Center" Margin="6,0,0,0" FontSize="12" Foreground="#CCCCCC" />
-                                            <ComboBox ItemsSource="{Binding ConcurrencyOptions}" SelectedItem="{Binding ParallelConcurrency, Mode=TwoWay}" Width="68" FontSize="12" />
+                                            <ComboBox ItemsSource="{Binding ConcurrencyOptions}" SelectedItem="{Binding ParallelConcurrency, Mode=TwoWay}" Width="74" FontSize="12" />
 
-                                            <RadioButton x:Name="RbIpV4" Content="IPv4" GroupName="IpMode" Tag="IPV4" Checked="OnIpModeRadioChecked"
-                                                         IsEnabled="{Binding SelectedTestMode.AllowIpv4}" MinWidth="0" Margin="6,0,0,0" FontSize="12" />
-                                            <RadioButton x:Name="RbIpV6" Content="IPv6" GroupName="IpMode" Tag="IPV6" Checked="OnIpModeRadioChecked"
-                                                         IsEnabled="{Binding SelectedTestMode.AllowIpv6}" MinWidth="0" FontSize="12" />
-                                            <RadioButton x:Name="RbIpDual" Content="IPv4+IPv6" GroupName="IpMode" Tag="DUAL" Checked="OnIpModeRadioChecked"
-                                                         IsEnabled="{Binding SelectedTestMode.AllowDual}" MinWidth="0" FontSize="12" />
+                                            <Rectangle Width="1" Height="16" Fill="#3F3F46" VerticalAlignment="Center" Margin="4,0" />
+
+                                            <TextBlock x:Name="LblResMinLeft" Text="下限:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
+                                            <ComboBox x:Name="CmbLeftSpeedFilter" SelectedValue="{Binding ActiveLeftTab.SpeedFilterKey, Mode=TwoWay}" SelectedValuePath="Tag"
+                                                      SelectionChanged="OnLeftResultMetricComboChanged" MinWidth="104" FontSize="12">
+                                                <ComboBoxItem x:Name="CbiAvgSpdLeft" Content="平均速度" Tag="AVG_SPEED" />
+                                                <ComboBoxItem x:Name="CbiPeakSpdLeft" Content="最大速度" Tag="PEAK_SPEED" />
+                                            </ComboBox>
+                                            <TextBox Width="52" Height="26" MinHeight="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.SpeedFilterMin, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
+                                            <TextBlock Text="MB/s" VerticalAlignment="Center" FontSize="11" Foreground="#B8B8B8" />
+
+                                            <TextBlock x:Name="LblResMaxLeft" Text="上限:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
+                                            <ComboBox x:Name="CmbLeftLatencyFilter" SelectedValue="{Binding ActiveLeftTab.LatencyFilterKey, Mode=TwoWay}" SelectedValuePath="Tag"
+                                                      SelectionChanged="OnLeftResultMetricComboChanged" MinWidth="136" FontSize="12">
+                                                <ComboBoxItem x:Name="CbiLat4Left" Content="応答速度（v4）" Tag="IPV4_LATENCY" />
+                                                <ComboBoxItem x:Name="CbiLat6Left" Content="応答速度（v6）" Tag="IPV6_LATENCY" />
+                                            </ComboBox>
+                                            <TextBox Width="52" Height="26" MinHeight="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.LatencyFilterMax, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
+                                            <TextBlock Text="ms" VerticalAlignment="Center" FontSize="11" Foreground="#B8B8B8" />
                                         </StackPanel>
                                     </ScrollViewer>
-
-                                    <!-- 右端アクションボタン群 -->
-                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" Margin="8,0,0,0">
-                                        <ToggleButton x:Name="BtnSplitToggle" Content="分割" IsChecked="{Binding IsSplitView, Mode=TwoWay}" Padding="10,3" FontSize="12" />
-                                        <Button x:Name="BtnClearResults" Content="クリア" Click="OnClearLeftTabResultsClick" Padding="10,3" FontSize="12" />
-                                        <Button x:Name="BtnLoadResults" Content="結果読込" Click="OnLoadResultsFileClick" Padding="10,3" FontSize="12" />
-                                        <Button x:Name="BtnSaveResults" Content="JSON保存" Click="OnSaveLeftResultsFileClick" Padding="10,3" FontSize="12" />
-                                    </StackPanel>
-                                </Grid>
+                                </StackPanel>
 
                                 <!-- 結果ペイン（左常時 + 右分割時） -->
                                 <Grid Grid.Row="1">
@@ -582,47 +631,11 @@
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
                                             <RowDefinition Height="*" />
                                         </Grid.RowDefinitions>
 
-                                        <!-- 行0: 左ペイン結果フィルタバー (§4.6) -->
-                                        <ScrollViewer x:Name="LeftResultFilterScrollViewer" Grid.Row="0" HorizontalAlignment="Left" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Margin="0,0,0,4" IsTabStop="False">
-                                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                                <TextBlock x:Name="LblResFilterLeft" Text="絞込:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
-                                                <TextBox Width="120" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.FilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
-
-                                                <TextBlock x:Name="LblResExcludeLeft" Text="除外:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
-                                                <TextBox Width="120" Height="26" MinHeight="26" Padding="8,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.ExcludeText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
-
-                                                <TextBlock x:Name="LblResMinLeft" Text="下限:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
-                                                <ComboBox x:Name="CmbLeftSpeedFilter" SelectedValue="{Binding ActiveLeftTab.SpeedFilterKey, Mode=TwoWay}" SelectedValuePath="Tag"
-                                                          SelectionChanged="OnLeftResultMetricComboChanged" MinWidth="104" FontSize="12">
-                                                    <ComboBoxItem x:Name="CbiAvgSpdLeft" Content="平均速度" Tag="AVG_SPEED" />
-                                                    <ComboBoxItem x:Name="CbiPeakSpdLeft" Content="最大速度" Tag="PEAK_SPEED" />
-                                                </ComboBox>
-                                                <TextBox Width="52" Height="26" MinHeight="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.SpeedFilterMin, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
-                                                <TextBlock Text="MB/s" VerticalAlignment="Center" FontSize="11" Foreground="#B8B8B8" />
-
-                                                <TextBlock x:Name="LblResMaxLeft" Text="上限:" VerticalAlignment="Center" FontSize="12" Foreground="#CCCCCC" />
-                                                <ComboBox x:Name="CmbLeftLatencyFilter" SelectedValue="{Binding ActiveLeftTab.LatencyFilterKey, Mode=TwoWay}" SelectedValuePath="Tag"
-                                                          SelectionChanged="OnLeftResultMetricComboChanged" MinWidth="136" FontSize="12">
-                                                    <ComboBoxItem x:Name="CbiLat4Left" Content="応答速度（v4）" Tag="IPV4_LATENCY" />
-                                                    <ComboBoxItem x:Name="CbiLat6Left" Content="応答速度（v6）" Tag="IPV6_LATENCY" />
-                                                </ComboBox>
-                                                <TextBox Width="52" Height="26" MinHeight="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" Text="{Binding ActiveLeftTab.LatencyFilterMax, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                         TextChanged="OnLeftResultFilterTextChanged" KeyDown="OnLeftResultFilterKeyDown" />
-                                                <TextBlock Text="ms" VerticalAlignment="Center" FontSize="11" Foreground="#B8B8B8" />
-
-                                                <TextBlock Text="{Binding LeftFilterCountText}" VerticalAlignment="Center" Foreground="#9CDCFE" FontSize="12" Margin="4,0,0,0" />
-                                            </StackPanel>
-                                        </ScrollViewer>
-
-                                        <!-- 行1: 左タブ一覧（右クリックメニュー・中クリック・ドラッグ並び替え・◁▷スクロール対応） -->
-                                        <Border Grid.Row="1" Background="#1B1B1D" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1,1,1,0" Padding="4,4,4,0">
+                                        <!-- 行0: 左タブ一覧（右クリックメニュー・中クリック・ドラッグ並び替え・◁▷スクロール対応） -->
+                                        <Border Grid.Row="0" Background="#1B1B1D" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1,1,1,0" Padding="4,4,4,0">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*" />
@@ -686,15 +699,16 @@
                                             </Grid>
                                         </Border>
 
-                                        <!-- 行2: 列ヘッダ（クリックで 降順 -> 昇順 -> 解除 ソート） -->
-                                        <Border Grid.Row="2" Background="#333337" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1,1,1,0" Padding="6,4">
+                                        <!-- 行1: 列ヘッダ（クリックで 降順 -> 昇順 -> 解除 ソート） -->
+                                        <Border Grid.Row="1" Background="#333337" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1,1,1,0" Padding="6,4"
+                                                RightTapped="OnResultHeaderRightTapped">
                                             <Border.ContextFlyout>
                                                 <MenuFlyout Opening="OnResultHeaderMenuOpening">
                                                     <MenuFlyoutItem x:Name="MenuResHeaderAutoFitCol" Text="列サイズを自動調整" Click="OnResultHeaderAutoFitClick" />
                                                     <MenuFlyoutItem x:Name="MenuResHeaderAutoFitAll" Text="全列サイズを自動調整" Click="OnResultHeaderAutoFitAllClick" />
                                                 </MenuFlyout>
                                             </Border.ContextFlyout>
-                                            <Grid>
+                                            <Grid x:Name="LeftResultHeaderGrid">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="32" />
                                                     <ColumnDefinition Width="36" />
@@ -726,9 +740,10 @@
                                             </Grid>
                                         </Border>
 
-                                        <!-- 行3: 仮想化結果リスト（セル単位着色） -->
-                                        <Border Grid.Row="3" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1">
+                                        <!-- 行2: 仮想化結果リスト（セル単位着色） -->
+                                        <Border Grid.Row="2" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1">
                                             <ListView x:Name="LeftResultListView" ItemsSource="{Binding LeftVisibleResults}" SelectionMode="Extended"
+                                                      ContainerContentChanging="OnResultListContainerContentChanging"
                                                       PointerReleased="OnResultListPointerReleased"
                                                       PointerCaptureLost="OnResultListPointerCaptureLost">
                                                 <ListView.Resources>
@@ -782,7 +797,11 @@
                                                                 <TextBlock Grid.Column="1" Text="{Binding Node}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" />
                                                             </Grid>
                                                             <TextBlock Grid.Column="3" Text="{Binding Status}" Foreground="{Binding StatusBrush}" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
-                                                            <TextBlock Grid.Column="4" Text="{Binding RegionCode}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
+                                                            <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                <Image Source="{Binding RegionFlagImageSource}" Visibility="{Binding RegionFlagVisibility}"
+                                                                       Width="15" Height="10" Stretch="Uniform" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding RegionCode}" VerticalAlignment="Center" FontSize="12" />
+                                                            </StackPanel>
                                                             <TextBlock Grid.Column="5" Text="{Binding AvgSpeedText}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
                                                             <TextBlock Grid.Column="6" Text="{Binding PeakSpeedText}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
                                                             <TextBlock Grid.Column="7" Text="{Binding TotalMbDisplay}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
@@ -885,7 +904,7 @@
                                         </Border>
 
                                         <Border Grid.Row="2" BorderBrush="{StaticResource BorderBrushDark}" BorderThickness="1">
-                                            <ListView ItemsSource="{Binding RightVisibleResults}" SelectionMode="Extended">
+                                            <ListView x:Name="RightResultListView" ItemsSource="{Binding RightVisibleResults}" SelectionMode="Extended">
                                                 <ListView.ItemTemplate>
                                                     <DataTemplate>
                                                         <Grid Height="26">
@@ -906,7 +925,11 @@
                                                                 <TextBlock Grid.Column="1" Text="{Binding Node}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" />
                                                             </Grid>
                                                             <TextBlock Grid.Column="1" Text="{Binding Status}" Foreground="{Binding StatusBrush}" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
-                                                            <TextBlock Grid.Column="2" Text="{Binding RegionCode}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
+                                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                <Image Source="{Binding RegionFlagImageSource}" Visibility="{Binding RegionFlagVisibility}"
+                                                                       Width="15" Height="10" Stretch="Uniform" VerticalAlignment="Center" />
+                                                                <TextBlock Text="{Binding RegionCode}" VerticalAlignment="Center" FontSize="12" />
+                                                            </StackPanel>
                                                             <TextBlock Grid.Column="3" Text="{Binding AvgSpeedText}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12" />
                                                             <TextBlock Grid.Column="4" Text="{Binding Detail}" Foreground="{Binding DetailBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" />
                                                         </Grid>
@@ -943,10 +966,11 @@
                                     </ListView.ItemContainerStyle>
                                     <ListView.ItemTemplate>
                                         <DataTemplate>
-                                            <TextBlock FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
-                                                       Loaded="OnLogLineTextBlockLoaded"
-                                                       Unloaded="OnLogLineTextBlockUnloaded"
-                                                       DataContextChanged="OnLogLineTextBlockDataContextChanged" />
+                                            <RichTextBlock FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
+                                                           IsTextSelectionEnabled="False"
+                                                           Loaded="OnLogLineRichTextLoaded"
+                                                           Unloaded="OnLogLineRichTextUnloaded"
+                                                           DataContextChanged="OnLogLineRichTextDataContextChanged" />
                                         </DataTemplate>
                                     </ListView.ItemTemplate>
                                 </ListView>

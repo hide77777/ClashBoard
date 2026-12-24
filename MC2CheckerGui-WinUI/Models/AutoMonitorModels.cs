@@ -137,11 +137,10 @@ public sealed partial class AutoMonitorGroupStatus : ObservableObject
     public string DisplayTitle => RouterProxyGroupItem.SplitLeadingEmoji(GroupName).title;
     public string? FlagCode => RouterProxyGroupItem.TryExtractFlagCode(DisplayIcon);
     public bool HasDisplayIcon => !string.IsNullOrEmpty(DisplayIcon);
-    public bool HasFlagImage => FlagCode is not null
-        && System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{FlagCode}.svg"));
+    public bool HasFlagImage => MC2CheckerGui.Helpers.FlagIconHelper.HasFlag(FlagCode);
     public bool HasTextIcon => HasDisplayIcon && !HasFlagImage;
-    public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => HasFlagImage && FlagCode is not null
-        ? new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{FlagCode}.svg")))
+    public Microsoft.UI.Xaml.Media.ImageSource? FlagImageSource => FlagCode is { } code
+        ? MC2CheckerGui.Helpers.FlagIconHelper.GetCachedFlagSource(code)
         : null;
 
     partial void OnGroupNameChanged(string value)
@@ -174,11 +173,10 @@ public sealed class AutoMonitorEventEntry
     public string DisplayTitle => RouterProxyGroupItem.SplitLeadingEmoji(GroupName).title;
     public string? FlagCode => RouterProxyGroupItem.TryExtractFlagCode(DisplayIcon);
     public bool HasDisplayIcon => !string.IsNullOrEmpty(DisplayIcon);
-    public bool HasFlagImage => FlagCode is not null
-        && System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{FlagCode}.svg"));
+    public bool HasFlagImage => MC2CheckerGui.Helpers.FlagIconHelper.HasFlag(FlagCode);
     public bool HasTextIcon => HasDisplayIcon && !HasFlagImage;
-    public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => HasFlagImage && FlagCode is not null
-        ? new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{FlagCode}.svg")))
+    public Microsoft.UI.Xaml.Media.ImageSource? FlagImageSource => FlagCode is { } code
+        ? MC2CheckerGui.Helpers.FlagIconHelper.GetCachedFlagSource(code)
         : null;
 
     public string TimestampText => Timestamp.ToString("HH:mm:ss");

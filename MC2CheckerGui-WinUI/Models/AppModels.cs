@@ -22,6 +22,7 @@ public sealed class AppSettings
     public string? ActiveProfileId { get; set; }
     public List<string>? SubUrlHistory { get; set; }
     public string? MihomoPath { get; set; }
+    public bool UseRouterTestEngine { get; set; } = false;
     public string? RouterApiUrl { get; set; }
     public string? RouterSecret { get; set; }
     public List<string>? RouterGroupNames { get; set; }
@@ -48,12 +49,15 @@ public sealed class AppSettings
     public string ResultFilterText { get; set; } = "";
     public string ResultExcludeText { get; set; } = "";
     public Dictionary<int, double> ResultColumnWidths { get; set; } = [];
+    public Dictionary<string, double> ConnectionColumnWidths { get; set; } = [];
+    public double RulesetWindowWidth { get; set; }
+    public double RulesetWindowHeight { get; set; }
 
     public int UiUpdateIntervalMs { get; set; } = 500;
     public int MeasureTimeoutMs { get; set; } = 5000;
     public int YellowThresholdMs { get; set; } = 400;
     public int RedThresholdMs { get; set; } = 800;
-    public int ParallelConcurrency { get; set; } = 12;
+    public int ParallelConcurrency { get; set; } = 10;
     public string MeasureIpMode { get; set; } = "IPV4";
     public bool ShowSelectedNodesOnly { get; set; }
     public bool ShowIpv4BadgeOnly { get; set; }
@@ -62,22 +66,93 @@ public sealed class AppSettings
     public int ConnectionUpdateIntervalMs { get; set; } = 1000;
     public bool ConnectionCollectEnabled { get; set; } = true;
     public int ConnectionMaxCount { get; set; } = 0;
+    public Dictionary<string, string> NodeRegions { get; set; } = [];
     public AutoMonitorConfig? AutoMonitor { get; set; }
+    public RulesetScheduleConfig? RulesetSchedule { get; set; }
 
     public void Normalize()
     {
         if (MeasureTimeoutMs < 500) MeasureTimeoutMs = 5000;
         if (YellowThresholdMs <= 0) YellowThresholdMs = 400;
         if (RedThresholdMs <= YellowThresholdMs) RedThresholdMs = Math.Max(800, YellowThresholdMs + 100);
-        ParallelConcurrency = Math.Clamp(ParallelConcurrency, 1, 48);
+        ParallelConcurrency = Math.Clamp(ParallelConcurrency, 1, 100);
         if (string.IsNullOrWhiteSpace(Language)) Language = "ja";
         if (string.IsNullOrWhiteSpace(SelectedTestModeTag)) SelectedTestModeTag = "PING_204";
         if (string.IsNullOrWhiteSpace(MeasureIpMode)) MeasureIpMode = "IPV4";
         if (ConnectionUpdateIntervalMs is not (100 or 200 or 500 or 1000)) ConnectionUpdateIntervalMs = 1000;
         if (ConnectionMaxCount < 0) ConnectionMaxCount = 0;
         ResultColumnWidths ??= [];
+        ConnectionColumnWidths ??= [];
+        NodeRegions ??= [];
         AutoMonitor ??= new AutoMonitorConfig();
         AutoMonitor.Normalize();
+        RulesetSchedule ??= new RulesetScheduleConfig();
+        RulesetSchedule.Normalize();
+    }
+}
+
+public sealed class RulesetScheduleConfig
+{
+    public bool Enabled { get; set; }
+    /// <summary>Daily / Weekly / Monthly / Interval</summary>
+    public string Mode { get; set; } = "Daily";
+    public int Hour { get; set; } = 4;
+    public int Minute { get; set; } = 0;
+    /// <summary>0 = Sunday .. 6 = Saturday</summary>
+    public int DayOfWeek { get; set; } = 1;
+    /// <summary>1..31（該当月に存在しない日は月末に丸める）</summary>
+    public int DayOfMonth { get; set; } = 1;
+    public int IntervalHours { get; set; } = 6;
+    public bool AutoConvertMrs { get; set; }
+    public DateTimeOffset? LastRunAt { get; set; }
+    public string LastRunSummary { get; set; } = "";
+
+    public void Normalize()
+    {
+        if (Mode is not ("Daily" or "Weekly" or "Monthly" or "Interval"))
+            Mode = "Daily";
+        Hour = Math.Clamp(Hour, 0, 23);
+        Minute = Math.Clamp(Minute, 0, 59);
+        DayOfWeek = Math.Clamp(DayOfWeek, 0, 6);
+        DayOfMonth = Math.Clamp(DayOfMonth, 1, 31);
+        IntervalHours = Math.Clamp(IntervalHours, 1, 168);
+        LastRunSummary ??= "";
+    }
+
+    public DateTimeOffset ComputeNextRun(DateTimeOffset nowLocal)
+    {
+        Normalize();
+        if (Mode == "Interval")
+        {
+            if (LastRunAt is { } last)
+            {
+                var next = last.ToLocalTime().AddHours(IntervalHours);
+                return next > nowLocal ? next : nowLocal.AddMinutes(1);
+            }
+            return nowLocal.AddHours(IntervalHours);
+        }
+
+        if (Mode == "Daily")
+        {
+            var today = new DateTimeOffset(nowLocal.Year, nowLocal.Month, nowLocal.Day, Hour, Minute, 0, nowLocal.Offset);
+            return today > nowLocal ? today : today.AddDays(1);
+        }
+
+        if (Mode == "Weekly")
+        {
+            int diff = (DayOfWeek - (int)nowLocal.DayOfWeek + 7) % 7;
+            var candidate = new DateTimeOffset(nowLocal.Year, nowLocal.Month, nowLocal.Day, Hour, Minute, 0, nowLocal.Offset).AddDays(diff);
+            return candidate > nowLocal ? candidate : candidate.AddDays(7);
+        }
+
+        // Monthly
+        int dayThisMonth = Math.Min(DayOfMonth, DateTime.DaysInMonth(nowLocal.Year, nowLocal.Month));
+        var thisMonth = new DateTimeOffset(nowLocal.Year, nowLocal.Month, dayThisMonth, Hour, Minute, 0, nowLocal.Offset);
+        if (thisMonth > nowLocal) return thisMonth;
+
+        var nextMonthBase = new DateTime(nowLocal.Year, nowLocal.Month, 1).AddMonths(1);
+        int dayNextMonth = Math.Min(DayOfMonth, DateTime.DaysInMonth(nextMonthBase.Year, nextMonthBase.Month));
+        return new DateTimeOffset(nextMonthBase.Year, nextMonthBase.Month, dayNextMonth, Hour, Minute, 0, nowLocal.Offset);
     }
 }
 
@@ -298,7 +373,15 @@ public sealed class MeasureResult : ObservableObject
     }
 
     private string _regionCode = "-";
-    public string RegionCode { get => _regionCode; set => SetProperty(ref _regionCode, value); }
+    public string RegionCode
+    {
+        get => _regionCode;
+        set
+        {
+            if (SetProperty(ref _regionCode, value))
+                RefreshFlag();
+        }
+    }
 
     private string _ipv4 = "-";
     public string Ipv4 { get => _ipv4; set => SetProperty(ref _ipv4, value); }
@@ -401,8 +484,10 @@ public sealed class MeasureResult : ObservableObject
     [JsonIgnore] public bool IsSelected { get => _isSelected; set => SetProperty(ref _isSelected, value); }
 
     [JsonIgnore] public bool IsPrimaryRow => SubOrder == 0;
-    [JsonIgnore] public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => IsPrimaryRow ? MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Node) : null;
+    [JsonIgnore] public ImageSource? FlagImageSource => IsPrimaryRow ? MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Node) : null;
     [JsonIgnore] public Microsoft.UI.Xaml.Visibility FlagVisibility => FlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+    [JsonIgnore] public ImageSource? RegionFlagImageSource => IsPrimaryRow ? MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForRegion(RegionCode) : null;
+    [JsonIgnore] public Microsoft.UI.Xaml.Visibility RegionFlagVisibility => RegionFlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     [JsonIgnore] public string IndexText => SubOrder == 0 ? Index.ToString(CultureInfo.InvariantCulture) : "";
     [JsonIgnore] public double TrafficMultiplier => TrafficMultiplierOverride ?? RegionMatcher.GetTrafficMultiplier(Node);
     [JsonIgnore] public double? BilledTotalMb => TotalMb.HasValue ? TotalMb.Value * TrafficMultiplier : null;
@@ -447,6 +532,14 @@ public sealed class MeasureResult : ObservableObject
     {
         OnPropertyChanged(nameof(Ipv4LatencyBrush));
         OnPropertyChanged(nameof(Ipv6LatencyBrush));
+    }
+
+    public void RefreshFlag()
+    {
+        OnPropertyChanged(nameof(FlagImageSource));
+        OnPropertyChanged(nameof(FlagVisibility));
+        OnPropertyChanged(nameof(RegionFlagImageSource));
+        OnPropertyChanged(nameof(RegionFlagVisibility));
     }
 
     private static Brush GetLatencyBrush(double? ms)
@@ -798,8 +891,14 @@ public sealed class NodeItem(int index, string name, bool isSelected = true) : O
 
     public Brush CardBackgroundBrush => IsSelected ? SelectedCardBg : NormalCardBg;
     public Brush CardBorderBrush => IsSelected ? SelectedCardBorder : NormalCardBorder;
-    public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource => MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Name);
+    public ImageSource? FlagImageSource => MC2CheckerGui.Helpers.FlagIconHelper.GetFlagSourceForNode(Name);
     public Microsoft.UI.Xaml.Visibility FlagVisibility => FlagImageSource is not null ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+
+    public void RefreshFlag()
+    {
+        OnPropertyChanged(nameof(FlagImageSource));
+        OnPropertyChanged(nameof(FlagVisibility));
+    }
 }
 
 public partial class RouterProxyGroupItem : ObservableObject
@@ -813,20 +912,11 @@ public partial class RouterProxyGroupItem : ObservableObject
 
     public string? FlagCode => TryExtractFlagCode(DisplayIcon);
 
-    public Microsoft.UI.Xaml.Media.Imaging.SvgImageSource? FlagImageSource
-    {
-        get
-        {
-            string? code = FlagCode;
-            if (code is null) return null;
-            string path = Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{code}.svg");
-            if (!File.Exists(path)) return null;
-            return new Microsoft.UI.Xaml.Media.Imaging.SvgImageSource(new Uri(path));
-        }
-    }
+    public ImageSource? FlagImageSource => FlagCode is { } code
+        ? MC2CheckerGui.Helpers.FlagIconHelper.GetCachedFlagSource(code)
+        : null;
 
-    public bool HasFlagImage => FlagCode is not null
-        && File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "Flags", $"{FlagCode}.svg"));
+    public bool HasFlagImage => MC2CheckerGui.Helpers.FlagIconHelper.HasFlag(FlagCode);
 
     public bool HasDisplayIcon => !string.IsNullOrEmpty(DisplayIcon);
     public bool HasTextIcon => HasDisplayIcon && !HasFlagImage;

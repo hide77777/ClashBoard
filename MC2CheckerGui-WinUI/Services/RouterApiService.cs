@@ -399,7 +399,7 @@ public sealed class RouterApiService : IDisposable
                 await Task.Delay(300, ct);
             }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             onWarning?.Invoke(LocalizationService.Instance.Format("Log_Router_DirectSwitchFailFmt", ex.Message));

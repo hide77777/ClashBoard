@@ -274,7 +274,7 @@ public sealed partial class TelegramSpeedService
         var tcp = new TcpClient { NoDelay = true };
         try
         {
-            await tcp.ConnectAsync(IPAddress.Loopback, LocalMihomoService.SerialMixedPort, ct);
+            await tcp.ConnectAsync(LocalMihomoService.ActiveProxyHost, LocalMihomoService.SerialMixedPort, ct);
             var stream = tcp.GetStream();
 
             // Greeting: NO AUTH (0x00)
@@ -344,7 +344,7 @@ public sealed partial class TelegramSpeedService
         var tcp = new TcpClient { NoDelay = true };
         try
         {
-            await tcp.ConnectAsync(IPAddress.Loopback, LocalMihomoService.SerialMixedPort, ct);
+            await tcp.ConnectAsync(LocalMihomoService.ActiveProxyHost, LocalMihomoService.SerialMixedPort, ct);
             var stream = tcp.GetStream();
 
             string hostPort = destHost.Contains(':') && !destHost.StartsWith('[')
@@ -612,8 +612,8 @@ public sealed partial class TelegramSpeedService
                 catch { }
             }, CancellationToken.None);
 
-            // UI 更新ループ
-            var uiTask = Task.Run(async () =>
+            // UI 更新ループ（WinUI バインディングへのクロススレッド例外を防ぐため呼び出し元の SynchronizationContext 上で実行）
+            async Task RunUiUpdateLoopAsync()
             {
                 int uiMs = Math.Max(monitorIntervalMs, 250);
                 using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(uiMs));
@@ -644,7 +644,9 @@ public sealed partial class TelegramSpeedService
                     }
                 }
                 catch (OperationCanceledException) { }
-            }, CancellationToken.None);
+            }
+
+            var uiTask = RunUiUpdateLoopAsync();
 
             // ダウンロード実行（並列チャンク or 標準方式）
             bool parallelSucceeded = false;

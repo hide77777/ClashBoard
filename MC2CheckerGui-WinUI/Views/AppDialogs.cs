@@ -39,6 +39,7 @@ public static class AppDialogs
 
     public static async Task<ContentDialogResult> ShowDialogSerializedAsync(ContentDialog dialog)
     {
+        DarkWindowHelper.ApplyLanguageFont(dialog);
         await DialogLock.WaitAsync();
         try
         {
@@ -1522,22 +1523,36 @@ public static class AppDialogs
 
     private static readonly Lock YouTubeEnvLock = new();
     private static Task<CoreWebView2Environment>? _cachedYouTubeWebViewEnvTask;
+    private static string? _cachedYouTubeWebViewProxyHost;
+    private static string? _initialYouTubeWebViewProxyHost;
 
     internal static Task<CoreWebView2Environment> CreateYouTubeWebViewEnvironmentAsync()
     {
-        Directory.CreateDirectory(AppPaths.YouTubeWebViewProfileDir);
+        string proxyHost = LocalMihomoService.ActiveProxyHost;
         lock (YouTubeEnvLock)
         {
-            if (_cachedYouTubeWebViewEnvTask is { IsFaulted: false, IsCanceled: false })
+            if (_cachedYouTubeWebViewEnvTask is { IsFaulted: false, IsCanceled: false }
+                && string.Equals(_cachedYouTubeWebViewProxyHost, proxyHost, StringComparison.OrdinalIgnoreCase))
+            {
                 return _cachedYouTubeWebViewEnvTask;
+            }
+
+            // 初回起動時のプロキシホストでは既存のログイン済みプロファイルをそのまま維持し、
+            // 同一プロセス内でホスト切替が発生した場合のみ別フォルダを使用して --proxy-server 変更を確実に反映する
+            _initialYouTubeWebViewProxyHost ??= proxyHost;
+            string profileDir = string.Equals(_initialYouTubeWebViewProxyHost, proxyHost, StringComparison.OrdinalIgnoreCase)
+                ? AppPaths.YouTubeWebViewProfileDir
+                : Path.Combine(AppPaths.ToolsDir, $"yt_webview_profile_{proxyHost.Replace('.', '_').Replace(':', '_')}");
+            Directory.CreateDirectory(profileDir);
 
             var opts = new CoreWebView2EnvironmentOptions
             {
                 AdditionalBrowserArguments =
-                    $"--proxy-server=\"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}\" --autoplay-policy=no-user-gesture-required --disable-quic"
+                    $"--proxy-server=\"http://{proxyHost}:{LocalMihomoService.SerialMixedPort}\" --autoplay-policy=no-user-gesture-required --disable-quic"
             };
+            _cachedYouTubeWebViewProxyHost = proxyHost;
             _cachedYouTubeWebViewEnvTask = CoreWebView2Environment
-                .CreateWithOptionsAsync(null, AppPaths.YouTubeWebViewProfileDir, opts)
+                .CreateWithOptionsAsync(null, profileDir, opts)
                 .AsTask();
             return _cachedYouTubeWebViewEnvTask;
         }

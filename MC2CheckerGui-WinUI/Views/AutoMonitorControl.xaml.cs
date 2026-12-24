@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Linq;
+using MC2CheckerGui.Helpers;
 using MC2CheckerGui.Models;
 using MC2CheckerGui.Services;
 using MC2CheckerGui.ViewModels;
@@ -28,9 +30,236 @@ public sealed partial class AutoMonitorControl : UserControl
     private int _sortState; // 0: None, 1: Desc, 2: Asc
     private string? _selectedGroupName;
 
+    private static readonly SolidColorBrush NodeTextForeground = new(Color.FromArgb(255, 0xE6, 0xE6, 0xE6));
+    private static readonly SolidColorBrush StandbyTextForeground = new(Color.FromArgb(255, 0xB8, 0xB8, 0xBE));
+    private static readonly SolidColorBrush LogTimestampForeground = new(Color.FromArgb(255, 0x85, 0x85, 0x85));
+
+    private sealed class GroupNodePanelSub
+    {
+        public required AutoMonitorGroupStatus Status { get; init; }
+        public required bool IsStandby { get; init; }
+        public required PropertyChangedEventHandler Handler { get; init; }
+    }
+
+    private readonly Dictionary<StackPanel, GroupNodePanelSub> _groupNodePanelSubs = [];
+    private readonly Dictionary<StackPanel, AutoMonitorEventEntry> _eventNodePanels = [];
+    private readonly HashSet<RichTextBlock> _monitorLogBlocks = [];
+    private int _pendingFlagRefresh;
+
     public AutoMonitorControl()
     {
         InitializeComponent();
+        Loaded += OnControlLoaded;
+        Unloaded += OnControlUnloaded;
+    }
+
+    private void OnControlLoaded(object sender, RoutedEventArgs e)
+    {
+        NodeRegionStore.RegionChanged -= OnNodeRegionChanged;
+        NodeRegionStore.RegionChanged += OnNodeRegionChanged;
+    }
+
+    private void OnControlUnloaded(object sender, RoutedEventArgs e)
+    {
+        NodeRegionStore.RegionChanged -= OnNodeRegionChanged;
+    }
+
+    private void OnNodeRegionChanged(string _, string __)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _pendingFlagRefresh, 1) != 0)
+            return;
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            System.Threading.Interlocked.Exchange(ref _pendingFlagRefresh, 0);
+
+            foreach (var (panel, sub) in _groupNodePanelSubs)
+                RenderGroupNodePanel(panel, sub.Status, sub.IsStandby);
+
+            foreach (var (panel, entry) in _eventNodePanels)
+                RenderEventNodePanel(panel, entry);
+
+            foreach (var rtb in _monitorLogBlocks)
+                RenderMonitorLogBlock(rtb, rtb.DataContext as string);
+        });
+    }
+
+    private void OnMonitorCurrentNodePanelLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel)
+            AttachGroupNodePanel(panel, panel.DataContext as AutoMonitorGroupStatus, isStandby: false);
+    }
+
+    private void OnMonitorCurrentNodePanelDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is StackPanel panel)
+            AttachGroupNodePanel(panel, args.NewValue as AutoMonitorGroupStatus, isStandby: false);
+    }
+
+    private void OnMonitorStandbyPanelLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel)
+            AttachGroupNodePanel(panel, panel.DataContext as AutoMonitorGroupStatus, isStandby: true);
+    }
+
+    private void OnMonitorStandbyPanelDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is StackPanel panel)
+            AttachGroupNodePanel(panel, args.NewValue as AutoMonitorGroupStatus, isStandby: true);
+    }
+
+    private void OnMonitorGroupPanelUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel)
+            DetachGroupNodePanel(panel);
+    }
+
+    private void AttachGroupNodePanel(StackPanel panel, AutoMonitorGroupStatus? status, bool isStandby)
+    {
+        DetachGroupNodePanel(panel);
+        RenderGroupNodePanel(panel, status, isStandby);
+        if (status is null) return;
+
+        string targetProp = isStandby
+            ? nameof(AutoMonitorGroupStatus.StandbyNodesSummary)
+            : nameof(AutoMonitorGroupStatus.CurrentNode);
+
+        void Handler(object? _, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == targetProp)
+            {
+                if (panel.DispatcherQueue.HasThreadAccess)
+                    RenderGroupNodePanel(panel, status, isStandby);
+                else
+                    panel.DispatcherQueue.TryEnqueue(() => RenderGroupNodePanel(panel, status, isStandby));
+            }
+        }
+
+        status.PropertyChanged += Handler;
+        _groupNodePanelSubs[panel] = new GroupNodePanelSub
+        {
+            Status = status,
+            IsStandby = isStandby,
+            Handler = Handler
+        };
+    }
+
+    private void DetachGroupNodePanel(StackPanel panel)
+    {
+        if (!_groupNodePanelSubs.Remove(panel, out var sub)) return;
+        sub.Status.PropertyChanged -= sub.Handler;
+    }
+
+    private static void RenderGroupNodePanel(StackPanel panel, AutoMonitorGroupStatus? status, bool isStandby)
+    {
+        if (status is null)
+        {
+            panel.Children.Clear();
+            return;
+        }
+
+        if (isStandby)
+        {
+            FlagIconHelper.PopulateSegmentedNodesWithFlags(
+                panel,
+                status.StandbyNodesSummary,
+                " / ",
+                StandbyTextForeground,
+                flagWidth: 15,
+                flagHeight: 10,
+                flagRightMargin: 3,
+                fontSize: 12);
+        }
+        else
+        {
+            FlagIconHelper.PopulateNodeWithFlag(
+                panel,
+                status.CurrentNode,
+                NodeTextForeground,
+                flagWidth: 16,
+                flagHeight: 11,
+                flagRightMargin: 4,
+                fontSize: 12);
+        }
+    }
+
+    private void OnMonitorEventNodePanelLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel && panel.DataContext is AutoMonitorEventEntry entry)
+        {
+            _eventNodePanels[panel] = entry;
+            RenderEventNodePanel(panel, entry);
+        }
+    }
+
+    private void OnMonitorEventNodePanelDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is StackPanel panel)
+        {
+            if (args.NewValue is AutoMonitorEventEntry entry)
+            {
+                _eventNodePanels[panel] = entry;
+                RenderEventNodePanel(panel, entry);
+            }
+            else
+            {
+                _eventNodePanels.Remove(panel);
+                panel.Children.Clear();
+            }
+        }
+    }
+
+    private void OnMonitorEventNodePanelUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is StackPanel panel)
+            _eventNodePanels.Remove(panel);
+    }
+
+    private static void RenderEventNodePanel(StackPanel panel, AutoMonitorEventEntry entry)
+    {
+        FlagIconHelper.PopulateSegmentedNodesWithFlags(
+            panel,
+            entry.NodeChangeText,
+            " -> ",
+            NodeTextForeground,
+            flagWidth: 14,
+            flagHeight: 9,
+            flagRightMargin: 2,
+            fontSize: 11);
+    }
+
+    private void OnMonitorLogRichTextLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is RichTextBlock rtb)
+        {
+            _monitorLogBlocks.Add(rtb);
+            RenderMonitorLogBlock(rtb, rtb.DataContext as string);
+        }
+    }
+
+    private void OnMonitorLogRichTextUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is RichTextBlock rtb)
+            _monitorLogBlocks.Remove(rtb);
+    }
+
+    private void OnMonitorLogRichTextDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        if (sender is RichTextBlock rtb)
+            RenderMonitorLogBlock(rtb, args.NewValue as string);
+    }
+
+    private static void RenderMonitorLogBlock(RichTextBlock rtb, string? text)
+    {
+        FlagIconHelper.PopulateRichTextWithNodeFlags(
+            rtb,
+            text,
+            NodeTextForeground,
+            LogTimestampForeground,
+            highlightRules: null,
+            flagWidth: 14,
+            flagHeight: 9,
+            flagRightMargin: 3);
     }
 
     public void Initialize(MainViewModel mainVm, AutoMonitorService service)
@@ -435,9 +664,30 @@ public sealed partial class AutoMonitorControl : UserControl
             foreach (var reg in AllRegions)
             {
                 bool active = cond.Regions.Contains(reg, StringComparer.OrdinalIgnoreCase);
+                object btnContent = reg;
+                if (FlagIconHelper.GetFlagSourceForRegion(reg) is { } flagSrc)
+                {
+                    var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                    sp.Children.Add(new Image
+                    {
+                        Source = flagSrc,
+                        Width = 14,
+                        Height = 9,
+                        Stretch = Stretch.Uniform,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = reg,
+                        FontSize = 11,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    btnContent = sp;
+                }
+
                 var rBtn = new Button
                 {
-                    Content = reg,
+                    Content = btnContent,
                     Padding = new Thickness(7, 2, 7, 2),
                     FontSize = 11,
                     Background = active

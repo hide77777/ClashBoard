@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Threading;
 using MC2CheckerGui.Helpers;
 using MC2CheckerGui.ViewModels;
 using MC2CheckerGui_WinUI.Views;
@@ -14,6 +15,12 @@ public partial class App : Application
 
     public App()
     {
+        // 高並列プローブ時の ThreadPool 枯渇による計測遅延を防止
+        ThreadPool.GetMinThreads(out int minWorker, out int minIo);
+        int targetMin = Math.Max(64, Environment.ProcessorCount * 4);
+        if (minWorker < targetMin || minIo < targetMin)
+            ThreadPool.SetMinThreads(Math.Max(minWorker, targetMin), Math.Max(minIo, targetMin));
+
         InitializeComponent();
 
         UnhandledException += async (_, e) =>

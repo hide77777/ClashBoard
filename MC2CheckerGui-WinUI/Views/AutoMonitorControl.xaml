@@ -115,12 +115,30 @@
                                     </Grid>
                                     <TextBlock Text="{x:Bind DisplayTitle, Mode=OneWay}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" />
                                 </StackPanel>
-                                <TextBlock Grid.Column="2" Text="{x:Bind CurrentNode, Mode=OneWay}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" Margin="4,0" />
+                                <Border Grid.Column="2" Background="Transparent" Margin="4,0" VerticalAlignment="Center"
+                                        ToolTipService.ToolTip="{x:Bind CurrentNode, Mode=OneWay}">
+                                    <ScrollViewer IsHitTestVisible="False" HorizontalScrollMode="Disabled" VerticalScrollMode="Disabled"
+                                                  HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                                                    Loaded="OnMonitorCurrentNodePanelLoaded"
+                                                    Unloaded="OnMonitorGroupPanelUnloaded"
+                                                    DataContextChanged="OnMonitorCurrentNodePanelDataContextChanged" />
+                                    </ScrollViewer>
+                                </Border>
                                 <TextBlock Grid.Column="3" Text="{x:Bind HealthState, Mode=OneWay}" VerticalAlignment="Center" HorizontalAlignment="Center" FontSize="12" FontWeight="SemiBold" Foreground="#4EC9B0" />
                                 <TextBlock Grid.Column="4" Text="{x:Bind LiveDlSpeedText, Mode=OneWay}" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Margin="4,0" />
                                 <TextBlock Grid.Column="5" Text="{x:Bind LastPingText, Mode=OneWay}" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Margin="4,0" />
                                 <TextBlock Grid.Column="6" Text="{x:Bind LastSpeedText, Mode=OneWay}" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Margin="4,0" />
-                                <TextBlock Grid.Column="7" Text="{x:Bind StandbyNodesSummary, Mode=OneWay}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" Margin="6,0" Foreground="#B8B8BE" />
+                                <Border Grid.Column="7" Background="Transparent" Margin="6,0" VerticalAlignment="Center"
+                                        ToolTipService.ToolTip="{x:Bind StandbyNodesSummary, Mode=OneWay}">
+                                    <ScrollViewer IsHitTestVisible="False" HorizontalScrollMode="Disabled" VerticalScrollMode="Disabled"
+                                                  HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                                                    Loaded="OnMonitorStandbyPanelLoaded"
+                                                    Unloaded="OnMonitorGroupPanelUnloaded"
+                                                    DataContextChanged="OnMonitorStandbyPanelDataContextChanged" />
+                                    </ScrollViewer>
+                                </Border>
                                 <TextBlock Grid.Column="8" Text="{x:Bind LastCheckedText, Mode=OneWay}" VerticalAlignment="Center" HorizontalAlignment="Center" FontSize="12" Foreground="#8A8A8A" />
                             </Grid>
                         </DataTemplate>
@@ -301,7 +319,16 @@
                                         </Grid>
                                         <TextBlock Text="{x:Bind DisplayTitle}" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
-                                    <TextBlock Grid.Column="3" Text="{x:Bind NodeChangeText}" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                    <Border Grid.Column="3" Background="Transparent" VerticalAlignment="Center"
+                                            ToolTipService.ToolTip="{x:Bind NodeChangeText}">
+                                        <ScrollViewer IsHitTestVisible="False" HorizontalScrollMode="Disabled" VerticalScrollMode="Disabled"
+                                                      HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
+                                                        Loaded="OnMonitorEventNodePanelLoaded"
+                                                        Unloaded="OnMonitorEventNodePanelUnloaded"
+                                                        DataContextChanged="OnMonitorEventNodePanelDataContextChanged" />
+                                        </ScrollViewer>
+                                    </Border>
                                     <TextBlock Grid.Column="4" Text="{x:Bind Reason}" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" />
                                     <TextBlock Grid.Column="5" Text="{x:Bind TrafficText}" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="11" Foreground="#9CDCFE" />
                                 </Grid>
@@ -331,7 +358,11 @@
                         </ListView.ItemContainerStyle>
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="x:String">
-                                <TextBlock Text="{x:Bind}" FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" />
+                                <RichTextBlock FontFamily="Consolas" FontSize="11" TextWrapping="Wrap"
+                                               IsTextSelectionEnabled="False"
+                                               Loaded="OnMonitorLogRichTextLoaded"
+                                               Unloaded="OnMonitorLogRichTextUnloaded"
+                                               DataContextChanged="OnMonitorLogRichTextDataContextChanged" />
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>

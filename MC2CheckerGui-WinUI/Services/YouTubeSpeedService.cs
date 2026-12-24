@@ -186,7 +186,7 @@ public sealed class YouTubeSpeedService
     {
         var handler = new SocketsHttpHandler
         {
-            Proxy = new WebProxy($"http://127.0.0.1:{LocalMihomoService.SerialMixedPort}"),
+            Proxy = new WebProxy($"http://{LocalMihomoService.ActiveProxyHost}:{LocalMihomoService.SerialMixedPort}"),
             UseProxy = true,
             UseCookies = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
