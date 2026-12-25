@@ -1,6 +1,6 @@
-# MC2CheckerGui-WinUI
+# ClashBoard 
 
-[English](https://github.com/hide77777/MC2CheckerGui-WinUI) | [简体中文](https://github.com/hide77777/MC2CheckerGui-WinUI/tree/zh)
+[English](https://github.com/hide77777/ClashBoard) | [简体中文](https://github.com/hide77777/ClashBoard/tree/zh)
 
 A portable Windows desktop tool built with **WinUI 3** for benchmarking Clash/Mihomo proxy subscriptions, monitoring real-time connections, and managing router proxy groups via **Mihomo External Controller API**.
 
@@ -21,10 +21,10 @@ A portable Windows desktop tool built with **WinUI 3** for benchmarking Clash/Mi
 ## Build
 
 ```powershell
-dotnet build MC2CheckerGui-WinUI.slnx -c Release
+dotnet build ClashBoard.slnx -c Release
 ```
 
-Or open `MC2CheckerGui-WinUI.slnx` in Visual Studio and build the project.
+Or open `ClashBoard.slnx` in Visual Studio and build the project.
 
 ## Notes
 
