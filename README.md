@@ -1,6 +1,6 @@
-# MC2CheckerGui-WinUI
+# ClashBoard
 
-[English](https://github.com/hide77777/MC2CheckerGui-WinUI) | [简体中文](https://github.com/hide77777/MC2CheckerGui-WinUI/tree/zh)
+[English](https://github.com/hide77777/ClashBoard) | [简体中文](https://github.com/hide77777/ClashBoard/tree/zh)
 
 基于 **WinUI 3** 构建的便携式 Windows 桌面工具，用于 Clash/Mihomo 代理订阅测速、实时连接监控，以及通过 **Mihomo External Controller API** 管理路由器代理组。
 
@@ -21,10 +21,10 @@
 ## 构建方式
 
 ```powershell
-dotnet build MC2CheckerGui-WinUI.slnx -c Release
+dotnet build ClashBoard.slnx -c Release
 ```
 
-也可以直接用 Visual Studio 打开 `MC2CheckerGui-WinUI.slnx` 进行构建。
+也可以直接用 Visual Studio 打开 `ClashBoard.slnx` 进行构建。
 
 ## 注意事项
 
