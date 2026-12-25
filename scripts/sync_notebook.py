@@ -1,4 +1,4 @@
-import datetime
+﻿import datetime
 import fnmatch
 import os
 import re
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import requests
 
-# ====== 設定エリア（MC2CheckerGui-WinUI 最適化版） ======
+# ====== 設定エリア（ClashBoard 最適化版） ======
 INCLUDE_EXTS = {
     ".cs", ".xaml", ".csproj", ".sln", ".slnx", ".props", ".targets",
     ".appxmanifest", ".manifest", ".md", ".ps1", ".py", ".xml", ".json",
@@ -30,17 +30,17 @@ EXCLUDE_FILE_PATTERNS = [
 
 MAX_FILE_BYTES = 300_000  # 300KB超のファイルはノイズ防止のためスキップ
 
-# ファイル名・サブフォルダ名に対して上から順に判定（親フォルダ名 MC2CheckerGui-WinUI での誤爆を防止）
+# ファイル名・サブフォルダ名に対して上から順に判定（親フォルダ名 ClashBoard での誤爆を防止）
 CATEGORY_RULES = [
     (
-        "MC2_01_Project_Config",
+        "CB_01_Project_Config",
         [
             r"\.(sln|slnx|csproj|appxmanifest|manifest|props|targets)$",
             r"(^|/)(App\.xaml(\.cs)?|Program\.cs|launchSettings\.json|README.*\.md)$",
         ],
     ),
     (
-        "MC2_02_UI_Views",
+        "CB_02_UI_Views",
         [
             r"(^|/)(Views|Controls|Converters|Styles|Themes)/",
             r"(^|/)MainWindow\.xaml(\.cs)?$",
@@ -50,26 +50,26 @@ CATEGORY_RULES = [
         ],
     ),
     (
-        "MC2_05_AutoMonitor_Router",
+        "CB_05_AutoMonitor_Router",
         [
             r"(^|/)[^/]*AutoMonitor[^/]*$",
         ],
     ),
     (
-        "MC2_03_SpeedTest",
+        "CB_03_SpeedTest",
         [
             r"(^|/)[^/]*(Speed|NetworkProbe|ToolDownload|RegionMatcher|TestMode)[^/]*$",
         ],
     ),
     (
-        "MC2_04_Connections_Mihomo",
+        "CB_04_Connections_Mihomo",
         [
             r"(^|/)[^/]*(Connection|Mihomo|Subscription|Router|MrsConverter|Rule)[^/]*$",
         ],
     ),
 ]
-DEFAULT_CATEGORY = "MC2_06_Core_Models_Other"
-OVERVIEW_DOC = "MC2_00_Overview_and_Tree"
+DEFAULT_CATEGORY = "CB_06_Core_Models_Other"
+OVERVIEW_DOC = "CB_00_Overview_and_Tree"
 
 EXT_TO_LANG = {
     ".cs": "csharp", ".xaml": "xml", ".csproj": "xml", ".xml": "xml",
